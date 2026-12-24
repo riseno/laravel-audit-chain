@@ -1,0 +1,77 @@
+//! The commands, and the options they share: `--organization` for one organization's chain,
+//! `--platform` for the application's alone, neither for every chain.
+
+mod verify;
+
+use laravel::console::clap;
+use laravel::container::Registrar;
+
+use crate::Chain;
+
+/// Register the commands and their schedule.
+pub(crate) fn register(app: &mut Registrar) {
+    verify::register(app);
+}
+
+/// The chains a command runs on.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct Chains {
+    /// One organization's chain, by its slug or its ID
+    #[cfg(feature = "organization")]
+    #[arg(long)]
+    organization: Option<String>,
+
+    /// The application's chain alone
+    #[arg(long)]
+    platform: bool,
+}
+
+impl Chains {
+    /// Runs `work` on each chain: the application's, then, with the `organization` feature, every
+    /// organization's, trashed ones too, each inside it, so one organization's error doesn't stop
+    /// the others. Each result comes with the chain's label, as `application` or
+    /// ``Acme (`acme`)``.
+    pub(crate) async fn each<T>(
+        &self,
+        work: impl AsyncFn(Chain) -> laravel::Result<T>,
+    ) -> laravel::Result<Vec<(String, laravel::Result<T>)>> {
+        let mut done = Vec::new();
+        #[cfg(feature = "organization")]
+        let application = self.organization.is_none();
+        #[cfg(not(feature = "organization"))]
+        let application = true;
+        if application {
+            done.push(("application".to_owned(), work(Chain::platform()).await));
+        }
+        if self.platform {
+            return Ok(done);
+        }
+        #[cfg(feature = "organization")]
+        {
+            use laravel_organization::Organization;
+
+            let mut organizations = Organization::query();
+            if let Some(named) = &self.organization {
+                organizations = match named.parse::<i64>() {
+                    Ok(id) => organizations.filter(Organization::id.eq(id)),
+                    Err(_) => organizations.filter(Organization::slug.eq(named.as_str())),
+                };
+            }
+            let organizations = organizations.order_by(Organization::id).get().await?;
+            if let (Some(named), true) = (&self.organization, organizations.is_empty()) {
+                done.push((
+                    named.clone(),
+                    Err(laravel::Error::msg(format!(
+                        "no organization has the slug or ID `{named}`"
+                    ))),
+                ));
+            }
+            for organization in organizations {
+                let label = format!("{} (`{}`)", organization.name, organization.slug);
+                let result = organization.execute(|| work(Chain::current())).await;
+                done.push((label, result));
+            }
+        }
+        Ok(done)
+    }
+}
