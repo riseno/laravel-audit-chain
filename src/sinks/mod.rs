@@ -2,7 +2,15 @@
 //! out of the database's reach. Each sink has a cursor per chain, and reconcile checks it holds
 //! what it was sent.
 
+mod elastic;
+mod fake;
+pub(crate) mod ship;
+
 use laravel::str::Uuid;
+
+pub use elastic::ElasticSink;
+pub use fake::{FakeSink, fake};
+pub use ship::{Reconciliation, Shipped};
 
 use crate::{Anchor, AuditEvent};
 

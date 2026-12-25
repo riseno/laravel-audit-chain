@@ -86,7 +86,15 @@ impl AuditChainServiceProvider {
         self
     }
 
-    /// A store the chains are shipped to, as well as kept in the database.
+    /// A store the chains are shipped to, as well as kept in the database. With one, `audit:ship`
+    /// runs hourly and `audit:reconcile` daily at 03:30.
+    ///
+    /// ```
+    /// use laravel_audit_chain::AuditChainServiceProvider;
+    /// use laravel_audit_chain::sinks::ElasticSink;
+    ///
+    /// let provider = AuditChainServiceProvider::new().sink(ElasticSink::from_env());
+    /// ```
     #[must_use]
     pub fn sink(mut self, sink: impl Sink) -> Self {
         self.sinks.push(Arc::new(sink));
@@ -108,6 +116,9 @@ impl ServiceProvider for AuditChainServiceProvider {
         crate::console::register(app);
         #[cfg(feature = "organization")]
         crate::integrations::organization::register(app);
+        if !self.sinks.is_empty() {
+            crate::console::schedule_sinks(app);
+        }
         app.instance(Settings {
             anchor_disk: anchor_disk(app.config()),
             sinks: self.sinks.clone(),
