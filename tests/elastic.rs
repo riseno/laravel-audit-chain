@@ -357,6 +357,22 @@ async fn setup_puts_the_lifecycle_policy_and_then_the_index_template() {
     let phases = &policy.data()["policy"]["phases"];
     assert_eq!(phases["hot"]["actions"]["rollover"]["max_age"], "30d");
     assert_eq!(phases["delete"]["min_age"], "730d");
+    // ..and the retention as asked, none keeping events for good.
+    for (days, delete) in [
+        (90, json!({ "min_age": "90d", "actions": { "delete": {} } })),
+        (0, Value::Null),
+    ] {
+        let sink = elastic().retention_days(days);
+        let http = cluster
+            .outside(async || {
+                let http = client::fake().with("es.test/*", json!({ "acknowledged": true }));
+                sink.setup().await?;
+                Ok(http)
+            })
+            .await
+            .unwrap();
+        assert_eq!(http.sent()[0].data()["policy"]["phases"]["delete"], delete);
+    }
     assert_eq!(
         (template.method(), template.url()),
         (&Method::PUT, "https://es.test/_index_template/acme-audit")

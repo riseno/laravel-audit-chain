@@ -32,7 +32,11 @@ pub struct ElasticSink {
     hosts: Vec<String>,
     api_key: Option<String>,
     stream: String,
+    retention_days: u32,
 }
+
+/// How many days the lifecycle policy keeps events by default, as reqit did.
+const RETENTION_DAYS: u32 = 730;
 
 /// Its API key stays out of logs.
 impl std::fmt::Debug for ElasticSink {
@@ -42,6 +46,7 @@ impl std::fmt::Debug for ElasticSink {
             .field("hosts", &self.hosts)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("stream", &self.stream)
+            .field("retention_days", &self.retention_days)
             .finish()
     }
 }
@@ -59,13 +64,16 @@ impl ElasticSink {
             hosts: vec![host.into()],
             api_key: None,
             stream: "audit-chain".to_owned(),
+            retention_days: RETENTION_DAYS,
         }
     }
 
     /// A sink as the environment says: `AUDIT_ELASTIC_HOSTS`, one or more URLs separated by
     /// commas, tried in turn when one can't be reached; `AUDIT_ELASTIC_API_KEY`, the API key's
-    /// encoded form; and `AUDIT_ELASTIC_STREAM`, `audit-chain` by default. Without a host, every
-    /// call fails, so a missing setting can't pass for a sink that holds the chain.
+    /// encoded form; `AUDIT_ELASTIC_STREAM`, `audit-chain` by default; and
+    /// `AUDIT_ELASTIC_RETENTION_DAYS`, as [`retention_days`](Self::retention_days) takes it, 730 by
+    /// default. Without a host, every call fails, so a missing setting can't pass for a sink that
+    /// holds the chain.
     ///
     /// ```
     /// let sink = laravel_audit_chain::sinks::ElasticSink::from_env();
@@ -86,6 +94,9 @@ impl ElasticSink {
             stream: env
                 .get("AUDIT_ELASTIC_STREAM")
                 .unwrap_or_else(|| "audit-chain".to_owned()),
+            retention_days: env
+                .get("AUDIT_ELASTIC_RETENTION_DAYS")
+                .unwrap_or(RETENTION_DAYS),
         }
     }
 
@@ -107,6 +118,20 @@ impl ElasticSink {
     #[must_use]
     pub fn stream(mut self, stream: impl Into<String>) -> Self {
         self.stream = stream.into();
+        self
+    }
+
+    /// How many days the stream's lifecycle policy keeps events, counted from when their backing
+    /// index rolled over, 730 by default; `0` keeps them for good. `audit:sink-setup` puts it.
+    /// From then on, reconcile finds the sink holding fewer events than were shipped, so keep
+    /// them as long as the chain is verified against them.
+    ///
+    /// ```
+    /// let sink = laravel_audit_chain::sinks::ElasticSink::new("http://localhost:9200").retention_days(0);
+    /// ```
+    #[must_use]
+    pub fn retention_days(mut self, days: u32) -> Self {
+        self.retention_days = days;
         self
     }
 
@@ -268,15 +293,20 @@ impl Sink for ElasticSink {
 
     async fn setup(&self) -> laravel::Result<()> {
         let stream = &self.stream;
-        // Roll the backing index over monthly, and keep events two years, as reqit did...
-        let policy = json!({
+        // Roll the backing index over monthly, and delete it after the retention, if any...
+        let mut policy = json!({
             "policy": {
                 "phases": {
                     "hot": { "actions": { "rollover": { "max_age": "30d", "max_primary_shard_size": "25gb" } } },
-                    "delete": { "min_age": "730d", "actions": { "delete": {} } },
                 },
             },
         });
+        if self.retention_days > 0 {
+            policy["policy"]["phases"]["delete"] = json!({
+                "min_age": format!("{}d", self.retention_days),
+                "actions": { "delete": {} },
+            });
+        }
         let keyword = json!({ "type": "keyword" });
         let date = json!({ "type": "date" });
         let template = json!({
