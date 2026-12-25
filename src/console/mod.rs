@@ -1,6 +1,8 @@
 //! The commands, and the options they share: `--organization` for one organization's chain,
 //! `--platform` for the application's alone, neither for every chain.
 
+mod anchor;
+mod export;
 mod verify;
 
 use laravel::console::clap;
@@ -11,6 +13,8 @@ use crate::Chain;
 /// Register the commands and their schedule.
 pub(crate) fn register(app: &mut Registrar) {
     verify::register(app);
+    anchor::register(app);
+    export::register(app);
 }
 
 /// The chains a command runs on.

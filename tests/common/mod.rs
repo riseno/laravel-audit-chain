@@ -244,6 +244,12 @@ pub fn driver() -> &'static str {
 /// An instance's settings, the tests' own migrations, laravel-organization's provider under the
 /// feature, and the audit chain's.
 pub fn application(url: &str) -> ApplicationBuilder {
+    application_with(url, AuditChainServiceProvider::new())
+}
+
+/// An instance as [`application`] makes, with `provider` for the audit chain's, such as one with
+/// an anchor disk.
+pub fn application_with(url: &str, provider: AuditChainServiceProvider) -> ApplicationBuilder {
     let builder = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -260,14 +266,21 @@ pub fn application(url: &str) -> ApplicationBuilder {
         providers.add(laravel_organization::OrganizationServiceProvider::<User>::new());
     });
     builder.with_providers(|providers| {
-        providers.add(AuditChainServiceProvider::new());
+        providers.add(provider);
     })
 }
 
 /// `n` instances on a new, migrated database, their clocks at [`NOW`].
 pub async fn cluster(n: usize) -> Cluster {
+    cluster_with(n, AuditChainServiceProvider::new()).await
+}
+
+/// `n` instances as [`cluster`] makes, each with `provider` for the audit chain's.
+pub async fn cluster_with(n: usize, provider: AuditChainServiceProvider) -> Cluster {
     let (url, database) = new_database();
-    let apps: Vec<Application> = (0..n).map(|_| application(&url).create()).collect();
+    let apps: Vec<Application> = (0..n)
+        .map(|_| application_with(&url, provider.clone()).create())
+        .collect();
     apps[0]
         .command("migrate:fresh --force")
         .await
@@ -373,4 +386,21 @@ pub async fn record(n: usize) -> laravel::Result<Vec<AuditEvent>> {
         );
     }
     Ok(events)
+}
+
+/// What an auditor recomputes from an event, as an exported JSON line has it: the SHA-256, as hex,
+/// of the event without its `hash`, as RFC 8785 canonical JSON.
+pub fn recompute(event: &serde_json::Value) -> String {
+    use sha2::Digest;
+
+    let mut document = event.clone();
+    document
+        .as_object_mut()
+        .expect("an event is an object")
+        .remove("hash");
+    let canonical = serde_json_canonicalizer::to_vec(&document).expect("canonical JSON");
+    sha2::Sha256::digest(canonical)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

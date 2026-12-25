@@ -11,6 +11,7 @@ pub mod sinks;
 
 pub use async_trait::async_trait;
 pub use chain::{Chain, PendingEvent, Problem, Verification};
+pub use chain::{Export, PendingStore};
 pub use error::Error;
 pub use models::{Anchor, AuditEvent, Head};
 pub use service_provider::{AuditChainServiceProvider, migrations};
