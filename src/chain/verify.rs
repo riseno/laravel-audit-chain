@@ -127,11 +127,14 @@ impl std::fmt::Display for Problem {
 /// With an anchor disk, the latest anchor's seq must be the head's or before it, with its hash.
 pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification> {
     let in_chain = || EventRow::query().filter(EventRow::organization_id.eq(organization_id));
-    let head: Option<Head> = HeadRow::query()
-        .filter(HeadRow::organization_id.eq(organization_id))
-        .first()
-        .await?
-        .map(Head::from);
+    let read_head = async || -> laravel::Result<Option<Head>> {
+        Ok(HeadRow::query()
+            .filter(HeadRow::organization_id.eq(organization_id))
+            .first()
+            .await?
+            .map(Head::from))
+    };
+    let mut head = read_head().await?;
     let unchained = in_chain().filter(EventRow::seq.is_null()).count().await?;
     let mut walk = Walk::default();
     if head.is_none() {
@@ -139,8 +142,13 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
             .filter(EventRow::seq.is_not_null())
             .count()
             .await?;
+        // An append commits its event and its head together, so events with no head after them
+        // are a deleted head's, not those of a chain started since the head was read.
         if events > 0 {
-            walk.problem(Problem::HeadMissing { events });
+            head = read_head().await?;
+            if head.is_none() {
+                walk.problem(Problem::HeadMissing { events });
+            }
         }
     }
     let mut after = 0;

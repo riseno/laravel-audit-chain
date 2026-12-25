@@ -14,21 +14,31 @@ use laravel::storage;
 use laravel::testing::prelude::*;
 use laravel_audit_chain::ImportedEvent;
 use laravel_audit_chain::prelude::*;
+use laravel_audit_chain::sinks::{self, FakeSink, Reconciliation};
 use laravel_organization::{OrganizationServiceProvider, rls};
 
 laravel::db::migrations!(fn rls_migrations = "tests/rls-migrations");
 
-/// One server, with row-level security on the package's tables.
-async fn secured() -> Cluster {
+/// One server, with row-level security on the package's tables, shipping to `sink`.
+async fn secured(sink: &FakeSink) -> Cluster {
     cluster_with(1, |url| {
         base(url)
             .with_migrations(rls_migrations())
             .with_providers(|providers| {
                 providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
-                providers.add(AuditChainServiceProvider::new());
+                providers.add(AuditChainServiceProvider::new().sink(sink.clone()));
             })
     })
     .await
+}
+
+/// Whether each of the chain's sinks holds what it was shipped.
+async fn in_sync(chain: Chain) -> laravel::Result<bool> {
+    Ok(chain
+        .reconcile()
+        .await?
+        .iter()
+        .all(Reconciliation::is_in_sync))
 }
 
 /// The rows of `audit_chain_events` the current statement reaches.
@@ -39,7 +49,8 @@ async fn rows() -> laravel::Result<u64> {
 #[tokio::test]
 async fn row_level_security_keeps_each_organization_to_its_own_chain() {
     let postgres = driver() == "postgres";
-    let cluster = secured().await;
+    let sink = sinks::fake();
+    let cluster = secured(&sink).await;
     let acme = cluster.organization.clone();
     let globex = cluster
         .outside(async || Ok(organization("Globex").await))
@@ -81,6 +92,11 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
             Chain::platform().record("organization.suspended").await?;
             assert_eq!(Chain::current().events().get().await?.len(), 3);
             assert!(Chain::current().verify().await?.is_intact());
+            // The cursors are written through the policies, Acme's here and the application's
+            // past them...
+            assert_eq!(Chain::current().ship().await?[0].seq, 3);
+            assert_eq!(Chain::platform().ship().await?[0].seq, 1);
+            assert!(in_sync(Chain::current()).await? && in_sync(Chain::platform()).await?);
             Ok(())
         })
         .await
@@ -125,6 +141,21 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
         .assert_error_output_contains("[application] intact: 1 events verified.")
         .assert_error_output_contains("[Acme (`acme`)] intact: 3 events verified.")
         .assert_error_output_contains("[Globex (`globex`)] intact: 1 events verified.");
+    // ..and by the commands, each chain's in its organization.
+    cluster
+        .app()
+        .command("audit:ship")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("[Globex (`globex`)] fake: 1 shipped, up to seq 1.");
+    cluster
+        .app()
+        .command("audit:reconcile")
+        .await
+        .assert_successful();
+    assert_eq!(sink.events().len(), 5);
+    let cursors = || rls::bypass(|| db::table("audit_chain_cursors").count());
+    assert_eq!(cluster.outside(async || cursors().await).await.unwrap(), 3);
 
     // The purge reaches the chain past the policies, and the application's chain records it.
     cluster
@@ -132,6 +163,7 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
             let _disk = storage::fake("local")?;
             acme.clone().purge().await?;
             assert_eq!(rls::bypass(rows).await?, 3);
+            assert_eq!(cursors().await?, 2);
             let purged = Chain::platform().events().latest().first().await?.unwrap();
             assert_eq!(purged.action, "audit.chain_purged");
             assert!(purged.subject_is(&acme));

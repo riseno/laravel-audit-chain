@@ -149,8 +149,17 @@ async fn exports_a_range_of_days_and_one_action() {
         cluster.on(0, async || audit(action).await).await.unwrap();
     }
     let (from, until) = (at("2027-01-05T00:00:00Z"), at("2027-01-05T23:59:59Z"));
-    let (day, voided) = cluster
+    let (day, voided, read) = cluster
         .on(0, async || {
+            // The same range as reading has it, both ends included...
+            let read: Vec<i64> = Chain::current()
+                .events()
+                .between(from, until)
+                .get()
+                .await?
+                .iter()
+                .filter_map(|event| event.seq)
+                .collect();
             let day = Chain::current()
                 .export()
                 .between(from, until)
@@ -164,11 +173,12 @@ async fn exports_a_range_of_days_and_one_action() {
                 .json()
                 .store("voided.jsonl")
                 .await?;
-            Ok((day, voided))
+            Ok((day, voided, read))
         })
         .await
         .unwrap();
     assert_eq!((day, voided), (3, 1));
+    assert_eq!(read, [2, 3, 4]);
     let seqs = |file: &str| -> Vec<i64> {
         lines(file)
             .iter()

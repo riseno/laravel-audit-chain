@@ -54,8 +54,7 @@ impl Chain {
     pub fn export(self) -> Export {
         Export {
             chain: self,
-            from: None,
-            until: None,
+            between: None,
             action: None,
             format: Format::Csv,
             record: self.record("audit.exported"),
@@ -80,8 +79,7 @@ impl Chain {
 #[must_use = "an export is made when it's stored or downloaded"]
 pub struct Export {
     chain: Chain,
-    from: Option<Timestamp>,
-    until: Option<Timestamp>,
+    between: Option<(Timestamp, Timestamp)>,
     action: Option<String>,
     format: Format,
     /// The export's own record, `audit.exported`.
@@ -95,10 +93,10 @@ enum Format {
 }
 
 impl Export {
-    /// The events from `from` to `until`, both included, by when they were recorded.
+    /// The events recorded from `from` to `until`, both included, as
+    /// [`Events::between`](crate::Events::between) reads them.
     pub fn between(mut self, from: Timestamp, until: Timestamp) -> Self {
-        self.from = Some(from);
-        self.until = Some(until);
+        self.between = Some((from, until));
         self
     }
 
@@ -186,8 +184,10 @@ impl Export {
         let events = db::table(EventRow::META.table)
             .filter(EventRow::organization_id.eq(organization_id))
             .filter(EventRow::seq.le(head))
-            .filter(self.from.map(|from| EventRow::created_at.ge(from)))
-            .filter(self.until.map(|until| EventRow::created_at.le(until)))
+            .filter(
+                self.between
+                    .map(|(from, until)| EventRow::created_at.between(from, until)),
+            )
             .filter(EventRow::action.eq_if_some(self.action.as_deref()));
         let rows = events.count().await?;
         let format = self.format;
@@ -216,8 +216,8 @@ impl Export {
         };
         self.record
             .with(json!({
-                "from": self.from,
-                "until": self.until,
+                "from": self.between.map(|(from, _)| from),
+                "until": self.between.map(|(_, until)| until),
                 "action": self.action,
                 "format": format,
                 "rows": rows,
