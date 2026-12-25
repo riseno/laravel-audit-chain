@@ -1,9 +1,13 @@
+mod events;
 pub(crate) mod hash;
+mod import;
 mod record;
 pub(crate) mod verify;
 
 use std::future::Future;
 
+pub use events::Events;
+pub use import::ImportedEvent;
 pub use record::PendingEvent;
 pub use verify::{Problem, Verification};
 

@@ -97,6 +97,8 @@ impl ServiceProvider for AuditChainServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(package_migrations());
         crate::console::register(app);
+        #[cfg(feature = "organization")]
+        crate::integrations::organization::register(app);
         app.instance(Settings {
             anchor_disk: self.anchor_disk.clone(),
             sinks: self.sinks.clone(),
