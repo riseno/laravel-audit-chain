@@ -11,7 +11,10 @@ pub mod sinks;
 
 pub use async_trait::async_trait;
 pub use chain::{Chain, PendingEvent, Problem, Verification};
+pub use chain::{Events, ImportedEvent};
 pub use error::Error;
+#[cfg(feature = "organization")]
+pub use integrations::organization::enable_row_level_security;
 pub use models::{Anchor, AuditEvent, Head};
 pub use service_provider::{AuditChainServiceProvider, migrations};
 
@@ -30,16 +33,13 @@ pub fn audit(action: impl Into<String>) -> PendingEvent {
     Chain::current().record(action)
 }
 
-/// The package's tables, for an application's migration that names them, such as one turning on
-/// laravel-organization's row-level security in a shared database:
+/// The package's tables, which `enable_row_level_security` puts under laravel-organization's
+/// row-level security in a shared database (its `rls::enable` takes only scoped models' tables):
 ///
 /// ```no_run
 /// # #[cfg(feature = "organization")]
 /// pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
-///     for table in laravel_audit_chain::TABLES {
-///         laravel_organization::rls::enable(tx, table).await?;
-///     }
-///     Ok(())
+///     laravel_audit_chain::enable_row_level_security(tx).await
 /// }
 /// ```
 pub const TABLES: [&str; 4] = [

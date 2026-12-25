@@ -42,16 +42,16 @@ pub struct PendingEvent {
 }
 
 /// The fields an event is recorded with.
-#[derive(Clone, Debug)]
-struct Draft {
-    action: String,
-    actor_type: Option<String>,
-    actor_id: Option<String>,
-    subject_type: Option<String>,
-    subject_id: Option<String>,
-    from_state: Option<String>,
-    to_state: Option<String>,
-    details: Option<Value>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Draft {
+    pub(crate) action: String,
+    pub(crate) actor_type: Option<String>,
+    pub(crate) actor_id: Option<String>,
+    pub(crate) subject_type: Option<String>,
+    pub(crate) subject_id: Option<String>,
+    pub(crate) from_state: Option<String>,
+    pub(crate) to_state: Option<String>,
+    pub(crate) details: Option<Value>,
 }
 
 impl PendingEvent {
@@ -141,7 +141,7 @@ impl IntoFuture for PendingEvent {
 }
 
 impl Draft {
-    fn validate(&self) -> laravel::Result<()> {
+    pub(crate) fn validate(&self) -> laravel::Result<()> {
         let refuse = |reason: String| Err(Error::InvalidEvent { reason }.into());
         if self.action.is_empty() {
             return refuse("its action is empty".to_owned());
@@ -253,7 +253,7 @@ pub(crate) async fn lock_head(organization_id: i64) -> laravel::Result<HeadRow> 
     Ok(head)
 }
 
-async fn insert(event: &AuditEvent) -> laravel::Result<()> {
+pub(crate) async fn insert(event: &AuditEvent) -> laravel::Result<()> {
     create!(EventRow {
         id: event.id,
         organization_id: event.organization_id,

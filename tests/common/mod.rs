@@ -241,10 +241,9 @@ pub fn driver() -> &'static str {
     }
 }
 
-/// An instance's settings, the tests' own migrations, laravel-organization's provider under the
-/// feature, and the audit chain's.
-pub fn application(url: &str) -> ApplicationBuilder {
-    let builder = Application::configure()
+/// An instance's settings and the tests' own migrations, with no provider.
+pub fn base(url: &str) -> ApplicationBuilder {
+    Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
             ("DATABASE_URL", url),
@@ -254,7 +253,12 @@ pub fn application(url: &str) -> ApplicationBuilder {
                 "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
             ),
         ])
-        .with_migrations(migrations());
+        .with_migrations(migrations())
+}
+
+/// [`base`], with laravel-organization's provider under the feature, and the audit chain's.
+pub fn application(url: &str) -> ApplicationBuilder {
+    let builder = base(url);
     #[cfg(feature = "organization")]
     let builder = builder.with_providers(|providers| {
         providers.add(laravel_organization::OrganizationServiceProvider::<User>::new());
@@ -266,8 +270,14 @@ pub fn application(url: &str) -> ApplicationBuilder {
 
 /// `n` instances on a new, migrated database, their clocks at [`NOW`].
 pub async fn cluster(n: usize) -> Cluster {
+    cluster_with(n, application).await
+}
+
+/// `n` instances on a new, migrated database, each made by `make` from the database's URL, their
+/// clocks at [`NOW`].
+pub async fn cluster_with(n: usize, make: impl Fn(&str) -> ApplicationBuilder) -> Cluster {
     let (url, database) = new_database();
-    let apps: Vec<Application> = (0..n).map(|_| application(&url).create()).collect();
+    let apps: Vec<Application> = (0..n).map(|_| make(&url).create()).collect();
     apps[0]
         .command("migrate:fresh --force")
         .await
