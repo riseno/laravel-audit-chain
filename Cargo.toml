@@ -11,8 +11,6 @@ homepage = "https://packages.atomesh.io/packages/laravel-audit-chain"
 keywords = ["laravel", "audit", "audit-log", "hash-chain", "tamper-evident"]
 categories = ["web-programming", "database", "cryptography"]
 exclude = [".env", "*.sqlite*"]
-# Nothing goes to crates.io before the first-release recipe's release step.
-publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.

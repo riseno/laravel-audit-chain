@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-Not released yet, for `laravel-rust` 0.5.0 and laravel-organization 0.5.
+Released on 2026-12-25, for `laravel-rust` 0.5.0 and laravel-organization 0.5.
 
 The first version, for Laravel Rust 0.5, on SQLite, PostgreSQL and MySQL. The [README](README.md) shows each part and [docs/api.md](docs/api.md) lists every item.
 
