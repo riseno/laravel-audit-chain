@@ -7,8 +7,8 @@ use super::Chains;
 use crate::events::ChainBroken;
 
 /// Verify each audit chain: every hash recomputed, every link and place checked, the head where
-/// the chain ends, and the latest anchor where the chain has it. A broken chain dispatches
-/// `ChainBroken`. Exits 1 when a chain has a problem or couldn't be read.
+/// the chain ends, and every anchor up to the head. A broken chain, or one that couldn't be read,
+/// dispatches `ChainBroken`. Exits 1 when a chain has a problem or couldn't be read.
 #[derive(clap::Parser)]
 #[command(name = "audit:verify")]
 pub(crate) struct Verify {
@@ -22,15 +22,24 @@ impl Verify {
         let verified = self
             .chains
             .each(async |chain| {
-                let report = chain.verify().await?;
+                let report = chain.verify().await;
                 // In the chain's organization, where a queued listener runs, and kept apart from
-                // the report, which is printed whatever a listener does...
-                let alerted = match report.problems.first() {
+                // the report, which is printed whatever a listener does. A chain that couldn't be
+                // verified alerts too, so a row or an anchor that can't be read doesn't silence it.
+                let first = match &report {
+                    Ok(report) => report
+                        .problems
+                        .first()
+                        .map(serde_json::to_value)
+                        .transpose()?,
+                    Err(_) => Some(serde_json::json!({ "problem": "unverified" })),
+                };
+                let alerted = match first {
                     Some(first) => {
                         ChainBroken {
-                            organization_id: report.organization_id,
-                            problems: report.problems.len(),
-                            first: serde_json::to_value(first)?,
+                            organization_id: chain.organization_id()?,
+                            problems: report.as_ref().map_or(0, |report| report.problems.len()),
+                            first,
                         }
                         .dispatch()
                         .await
@@ -42,8 +51,12 @@ impl Verify {
             .await?;
         let mut failed = false;
         for (chain, result) in verified {
-            match result {
-                Ok((report, _)) if report.is_intact() => {
+            let (report, alerted) = match result {
+                Ok(verified) => verified,
+                Err(error) => (Err(error), Ok(())),
+            };
+            match report {
+                Ok(report) if report.is_intact() => {
                     let anchored = match &report.anchor {
                         Some(anchor) => format!(", anchored at seq {}", anchor.seq),
                         None => String::new(),
@@ -57,7 +70,7 @@ impl Verify {
                         report.checked
                     ));
                 }
-                Ok((report, alerted)) => {
+                Ok(report) => {
                     failed = true;
                     console.error(format!(
                         "[{chain}] BROKEN: {} problems, {} events walked.",
@@ -67,14 +80,14 @@ impl Verify {
                     for problem in &report.problems {
                         console.error(format!("  {problem}"));
                     }
-                    if let Err(error) = alerted {
-                        console.error(format!("  ChainBroken's listeners failed: {error}"));
-                    }
                 }
                 Err(error) => {
                     failed = true;
                     console.error(format!("[{chain}] couldn't be verified: {error}"));
                 }
+            }
+            if let Err(error) = alerted {
+                console.error(format!("  ChainBroken's listeners failed: {error}"));
             }
         }
         Ok(u8::from(failed))

@@ -209,12 +209,13 @@ impl Export {
         Ok((rows, stream::iter(header).chain(batches).boxed()))
     }
 
-    async fn recorded(self, rows: u64) -> laravel::Result<AuditEvent> {
+    async fn recorded(&self, rows: u64) -> laravel::Result<AuditEvent> {
         let format = match self.format {
             Format::Csv => "csv",
             Format::Json => "json",
         };
         self.record
+            .clone()
             .with(json!({
                 "from": self.between.map(|(from, _)| from),
                 "until": self.between.map(|(_, until)| until),
@@ -306,16 +307,16 @@ impl IntoFuture for PendingStore {
                 None => storage::default_disk()?,
             };
             let export = &self.export;
-            let rows = export
+            export
                 .chain
                 .run(async |organization_id| {
                     let (rows, file) = export.file(organization_id).await?;
+                    // Recorded first, so an export whose record can't be made isn't written...
+                    export.recorded(rows).await?;
                     disk.write_stream(&self.path, file).await?;
                     Ok(rows)
                 })
-                .await?;
-            self.export.recorded(rows).await?;
-            Ok(rows)
+                .await
         })
     }
 }

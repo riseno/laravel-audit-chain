@@ -1,5 +1,5 @@
-//! Verifying a chain against its latest anchor, which catches what the walk can't: a rewrite with
-//! every hash and the head recomputed, and a tail cut with the head set back to match.
+//! Verifying a chain against its anchors, which catch what the walk can't: a rewrite with every
+//! hash and the head recomputed, and a tail cut with the head set back to match.
 
 mod common;
 
@@ -19,38 +19,6 @@ async fn anchored() -> (Cluster, FakeDisk) {
     .await;
     let disk = cluster.outside(async || storage::fake("s3")).await.unwrap();
     (cluster, disk)
-}
-
-/// Rewrites the current chain from `seq` on, as a database owner with the triggers dropped can:
-/// `action` changed there, each hash after it recomputed and linked, and the head moved to match.
-async fn rewrite(events: &[AuditEvent], seq: usize, action: &str) -> laravel::Result<()> {
-    drop_triggers().await?;
-    let mut events = events.to_vec();
-    events[seq - 1].action = action.to_owned();
-    for i in seq - 1..events.len() {
-        if i > 0 {
-            events[i].prev_hash = events[i - 1].hash.clone();
-        }
-        events[i].hash = Some(recompute(&serde_json::to_value(&events[i])?));
-        let event = &events[i];
-        sql(format!(
-            "update audit_chain_events set action = '{}', prev_hash = '{}', hash = '{}' where id = '{}'",
-            event.action,
-            event.prev_hash.as_deref().unwrap_or_default(),
-            event.hash.as_deref().unwrap_or_default(),
-            event.id
-        ))
-        .await?;
-    }
-    sql(format!(
-        "update audit_chain_heads set hash = '{}' where organization_id = {}",
-        events
-            .last()
-            .and_then(|event| event.hash.as_deref())
-            .unwrap_or_default(),
-        chain_id()
-    ))
-    .await
 }
 
 #[tokio::test]
@@ -189,7 +157,7 @@ async fn a_chain_deleted_with_its_head_is_behind_its_anchor() {
 }
 
 #[tokio::test]
-async fn the_latest_anchor_is_the_highest_seq() {
+async fn every_anchor_is_checked_and_the_latest_is_the_highest_seq() {
     let (cluster, disk) = anchored().await;
     let report = cluster
         .on(0, async || {
@@ -214,14 +182,15 @@ async fn the_latest_anchor_is_the_highest_seq() {
         .await
         .unwrap();
     assert_eq!(report.anchor.as_ref().map(|anchor| anchor.seq), Some(10));
-    assert!(
-        matches!(
-            report.problems.as_slice(),
-            [Problem::AnchorMismatch { seq: 10, .. }]
-        ),
-        "{:?}",
-        report.problems
-    );
+    let mismatched: Vec<i64> = report
+        .problems
+        .iter()
+        .map(|problem| match problem {
+            Problem::AnchorMismatch { seq, .. } => *seq,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(mismatched, [2, 9, 10]);
 }
 
 #[tokio::test]

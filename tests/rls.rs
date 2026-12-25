@@ -90,11 +90,11 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
                 .await?;
             assert_eq!(Chain::current().backfill().await?, 1);
             Chain::platform().record("organization.suspended").await?;
-            assert_eq!(Chain::current().events().get().await?.len(), 3);
+            assert_eq!(Chain::current().events().get().await?.len(), 4);
             assert!(Chain::current().verify().await?.is_intact());
             // The cursors are written through the policies, Acme's here and the application's
             // past them...
-            assert_eq!(Chain::current().ship().await?[0].seq, 3);
+            assert_eq!(Chain::current().ship().await?[0].seq, 4);
             assert_eq!(Chain::platform().ship().await?[0].seq, 1);
             assert!(in_sync(Chain::current()).await? && in_sync(Chain::platform()).await?);
             Ok(())
@@ -104,9 +104,9 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
     cluster
         .outside(async || {
             globex.execute(|| record(1)).await?;
-            assert_eq!(acme.execute(rows).await?, if postgres { 3 } else { 5 });
-            assert_eq!(globex.execute(rows).await?, if postgres { 1 } else { 5 });
-            assert_eq!(rls::bypass(rows).await?, 5);
+            assert_eq!(acme.execute(rows).await?, if postgres { 4 } else { 6 });
+            assert_eq!(globex.execute(rows).await?, if postgres { 1 } else { 6 });
+            assert_eq!(rls::bypass(rows).await?, 6);
             if postgres {
                 let refused = rows().await.expect_err("no organization set");
                 assert!(
@@ -139,7 +139,7 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
         .await
         .assert_successful()
         .assert_error_output_contains("[application] intact: 1 events verified.")
-        .assert_error_output_contains("[Acme (`acme`)] intact: 3 events verified.")
+        .assert_error_output_contains("[Acme (`acme`)] intact: 4 events verified.")
         .assert_error_output_contains("[Globex (`globex`)] intact: 1 events verified.");
     // ..and by the commands, each chain's in its organization.
     cluster
@@ -153,7 +153,7 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
         .command("audit:reconcile")
         .await
         .assert_successful();
-    assert_eq!(sink.events().len(), 5);
+    assert_eq!(sink.events().len(), 6);
     let cursors = || rls::bypass(|| db::table("audit_chain_cursors").count());
     assert_eq!(cluster.outside(async || cursors().await).await.unwrap(), 3);
 

@@ -369,6 +369,38 @@ pub async fn drop_triggers() -> laravel::Result<()> {
     Ok(())
 }
 
+/// Rewrites the current chain from `seq` on, as a database owner with the triggers dropped can:
+/// `action` changed there, each hash after it recomputed and linked, and the head moved to match.
+pub async fn rewrite(events: &[AuditEvent], seq: usize, action: &str) -> laravel::Result<()> {
+    drop_triggers().await?;
+    let mut events = events.to_vec();
+    events[seq - 1].action = action.to_owned();
+    for i in seq - 1..events.len() {
+        if i > 0 {
+            events[i].prev_hash = events[i - 1].hash.clone();
+        }
+        events[i].hash = Some(recompute(&serde_json::to_value(&events[i])?));
+        let event = &events[i];
+        sql(format!(
+            "update audit_chain_events set action = '{}', prev_hash = '{}', hash = '{}' where id = '{}'",
+            event.action,
+            event.prev_hash.as_deref().unwrap_or_default(),
+            event.hash.as_deref().unwrap_or_default(),
+            event.id
+        ))
+        .await?;
+    }
+    sql(format!(
+        "update audit_chain_heads set hash = '{}' where organization_id = {}",
+        events
+            .last()
+            .and_then(|event| event.hash.as_deref())
+            .unwrap_or_default(),
+        chain_id()
+    ))
+    .await
+}
+
 /// The current chain's ID: Acme's with the `organization` feature, else the application's.
 pub fn chain_id() -> i64 {
     #[cfg(feature = "organization")]

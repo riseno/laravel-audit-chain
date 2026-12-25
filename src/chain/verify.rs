@@ -1,6 +1,8 @@
 //! Verifying a chain: each event's hash recomputed from its fields, each link to the one before,
 //! no place missing, and the head where the chain ends.
 
+use std::collections::HashMap;
+
 use laravel::str::Uuid;
 use serde::Serialize;
 
@@ -37,8 +39,8 @@ pub struct Verification {
     pub unchained: u64,
     /// The head the walk ran to, `None` for a chain that has none.
     pub head: Option<Head>,
-    /// The latest anchor, which the chain was checked against: `None` without an anchor disk or
-    /// before the chain's first anchor.
+    /// The latest anchor, the one with the highest seq: `None` without an anchor disk or before
+    /// the chain's first anchor. The chain was checked against every anchor up to its head.
     pub anchor: Option<Anchor>,
     /// What's wrong, in chain order, the first 100.
     pub problems: Vec<Problem>,
@@ -69,7 +71,8 @@ pub enum Problem {
     HeadMismatch { seq: i64, hash: String },
     /// Events are chained past the head: the head was set back, or rows were added after it.
     PastHead { last: i64, head: i64 },
-    /// The latest anchor's hash isn't the chain's at its place: the chain was rewritten.
+    /// An anchor's hash isn't the chain's at its place, or its file names another place or chain
+    /// than its content: the chain was rewritten, or the anchor forged.
     AnchorMismatch {
         seq: i64,
         anchored: String,
@@ -77,6 +80,8 @@ pub enum Problem {
     },
     /// The latest anchor is past the head: the chain was cut and its head set back.
     BehindAnchor { head: i64, anchored: i64 },
+    /// An event is chained at a place before the first, 1: it was added there.
+    BeforeFirst { seq: i64, id: Uuid },
 }
 
 impl std::fmt::Display for Problem {
@@ -116,6 +121,10 @@ impl std::fmt::Display for Problem {
                 formatter,
                 "the head is at seq {head}, behind the anchor at seq {anchored}"
             ),
+            Self::BeforeFirst { seq, id } => write!(
+                formatter,
+                "seq {seq} ({id}): it's chained before the first place, 1"
+            ),
         }
     }
 }
@@ -124,7 +133,9 @@ impl std::fmt::Display for Problem {
 ///
 /// It reads the head first and walks to the head's place, so events appended meanwhile wait for
 /// the next run, and it needs no snapshot: an append commits its event and its head together.
-/// With an anchor disk, the latest anchor's seq must be the head's or before it, with its hash.
+/// With an anchor disk, the latest anchor's seq must be the head's or before it, and each anchor
+/// up to the head must have the chain's hash at its seq: a rewrite anchored since doesn't match the
+/// anchors before it.
 pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification> {
     let in_chain = || EventRow::query().filter(EventRow::organization_id.eq(organization_id));
     let read_head = async || -> laravel::Result<Option<Head>> {
@@ -151,9 +162,13 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
             }
         }
     }
-    let mut after = 0;
+    // From the lowest seq any row has, so a row forged before seq 1 is walked too...
+    let mut after = None;
     loop {
-        let mut batch = in_chain().filter(EventRow::seq.gt(after));
+        let mut batch = in_chain().filter(EventRow::seq.is_not_null());
+        if let Some(after) = after {
+            batch = batch.filter(EventRow::seq.gt(after));
+        }
         if let Some(head) = &head {
             batch = batch.filter(EventRow::seq.le(head.seq));
         }
@@ -161,7 +176,7 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
         let Some(last) = rows.last().and_then(|row| row.seq) else {
             break;
         };
-        after = last;
+        after = Some(last);
         for row in rows {
             walk.step(&AuditEvent::from(row))?;
         }
@@ -169,7 +184,7 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
     walk.finish(head.as_ref());
     // Rows past the head committed with a head past them, and an anchor names a head the chain
     // had, so neither is past a fresh read of the head but by tampering...
-    let anchor = anchor::latest(organization_id).await?;
+    let mut anchors = anchor::anchors(organization_id).await?;
     let last = in_chain().max(EventRow::seq).await?.flatten();
     let now = HeadRow::query()
         .filter(HeadRow::organization_id.eq(organization_id))
@@ -181,27 +196,38 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
     {
         walk.problem(Problem::PastHead { last, head: now });
     }
-    // ..and a rewrite that recomputed every hash and the head still differs from its anchor.
-    if let Some(anchor) = &anchor {
-        let now = now.unwrap_or(0);
-        if anchor.seq > now {
-            walk.problem(Problem::BehindAnchor {
-                head: now,
-                anchored: anchor.seq,
+    let now = now.unwrap_or(0);
+    if let Some((anchored, _)) = anchors.last()
+        && *anchored > now
+    {
+        walk.problem(Problem::BehindAnchor {
+            head: now,
+            anchored: *anchored,
+        });
+    }
+    // ..and a rewrite that recomputed every hash and the head still differs from every anchor
+    // before it, the latest written since included.
+    let anchored: Vec<&(i64, Anchor)> = anchors.iter().filter(|(seq, _)| *seq <= now).collect();
+    let mut found = HashMap::new();
+    for some in anchored.chunks(BATCH as usize) {
+        let rows = in_chain()
+            .filter(EventRow::seq.is_in(some.iter().map(|(seq, _)| *seq)))
+            .get()
+            .await?;
+        found.extend(
+            rows.into_iter()
+                .filter_map(|row| Some((row.seq?, row.hash))),
+        );
+    }
+    for (seq, anchor) in anchored {
+        let found = found.get(seq).cloned().flatten();
+        let named = (anchor.organization_id, anchor.seq) == (organization_id, *seq);
+        if !named || found.as_deref() != Some(anchor.hash.as_str()) {
+            walk.problem(Problem::AnchorMismatch {
+                seq: *seq,
+                anchored: anchor.hash.clone(),
+                found,
             });
-        } else {
-            let found = in_chain()
-                .filter(EventRow::seq.eq(anchor.seq))
-                .value(EventRow::hash)
-                .await?
-                .flatten();
-            if found.as_deref() != Some(anchor.hash.as_str()) {
-                walk.problem(Problem::AnchorMismatch {
-                    seq: anchor.seq,
-                    anchored: anchor.hash.clone(),
-                    found,
-                });
-            }
         }
     }
     Ok(Verification {
@@ -209,7 +235,7 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
         checked: walk.checked,
         unchained,
         head,
-        anchor,
+        anchor: anchors.pop().map(|(_, anchor)| anchor),
         problems: walk.problems,
     })
 }
@@ -246,6 +272,10 @@ impl Walk {
     /// Checks `event`, the next chained one in seq order.
     pub(crate) fn step(&mut self, event: &AuditEvent) -> laravel::Result<()> {
         let seq = event.seq.expect("a chained event");
+        if seq < 1 {
+            self.problem(Problem::BeforeFirst { seq, id: event.id });
+            return Ok(());
+        }
         if seq > self.next {
             self.problem(Problem::Missing {
                 from: self.next,
@@ -422,6 +452,40 @@ mod tests {
                     id: events[2].id
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn cut_first_events_leave_a_gap_from_the_start() {
+        let mut events = chain(4);
+        let head = head(&events);
+        events.drain(..2);
+        assert_eq!(
+            walk(&events, Some(&head)),
+            [
+                Problem::Missing { from: 1, to: 2 },
+                Problem::BrokenLink {
+                    seq: 3,
+                    id: events[0].id
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_before_the_first_place_is_reported_and_skipped() {
+        let mut events = chain(2);
+        let head = head(&events);
+        let mut forged = events[0].clone();
+        forged.id = laravel::str::uuid7();
+        forged.seq = Some(-1);
+        events.insert(0, forged.clone());
+        assert_eq!(
+            walk(&events, Some(&head)),
+            [Problem::BeforeFirst {
+                seq: -1,
+                id: forged.id
+            }]
         );
     }
 

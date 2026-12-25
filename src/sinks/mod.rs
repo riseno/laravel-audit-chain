@@ -53,7 +53,9 @@ pub trait Sink: Send + Sync + 'static {
     fn name(&self) -> &str;
 
     /// Stores `events`, which may have been shipped before, as after a crash: one delivery for
-    /// each, in order. An event the sink has already counts as stored.
+    /// each, in order. An event the sink holds already counts as stored when it holds the same
+    /// hash for it, and is refused when it holds another, as after the chain was rewritten and its
+    /// cursor set back: what it holds stays as it was shipped.
     async fn ship(&self, events: &[AuditEvent]) -> laravel::Result<Vec<Delivery>>;
 
     /// How many events it holds for chain `organization_id`.

@@ -109,6 +109,11 @@ impl Chain {
         self.run(verify::verify).await
     }
 
+    /// The chain's organization ID: `0` for the application's.
+    pub(crate) fn organization_id(self) -> laravel::Result<i64> {
+        if self.platform { Ok(0) } else { organization() }
+    }
+
     /// Runs `work` with the chain's organization ID, on the chain's database.
     pub(crate) async fn run<T, F>(self, work: impl FnOnce(i64) -> F) -> laravel::Result<T>
     where

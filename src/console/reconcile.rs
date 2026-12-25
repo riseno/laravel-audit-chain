@@ -9,9 +9,9 @@ use crate::Chain;
 use crate::events::SinkOutOfSync;
 use crate::sinks::ship::reconcile_each;
 
-/// Reconcile each audit chain with each sink: as many events as its cursor says, and the chain's
-/// hash for the last. A sink out of sync dispatches `SinkOutOfSync`. Exits 1 when one is, or
-/// couldn't be checked.
+/// Reconcile each audit chain with each sink: as many events as its cursor says, the chain's hash
+/// for the last, and no event left waiting for more than a day. A sink out of sync dispatches
+/// `SinkOutOfSync`. Exits 1 when one is, or couldn't be checked.
 #[derive(clap::Parser)]
 #[command(name = "audit:reconcile")]
 pub(crate) struct Reconcile {
@@ -84,8 +84,12 @@ impl Reconcile {
                         } else {
                             format!(", and not the chain's hash for seq {}", found.shipped)
                         };
+                        let stalled = match found.stalled_since {
+                            Some(at) => format!(", and none of the events since {at}"),
+                            None => String::new(),
+                        };
                         console.error(format!(
-                            "[{chain}] {sink}: OUT OF SYNC: shipped to seq {}, it holds {} events{hash}.",
+                            "[{chain}] {sink}: OUT OF SYNC: shipped to seq {}, it holds {} events{hash}{stalled}.",
                             found.shipped, found.held
                         ));
                         if let Err(error) = alerted {

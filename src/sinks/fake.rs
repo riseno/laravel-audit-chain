@@ -97,8 +97,17 @@ impl Sink for FakeSink {
                 if held.refusing.remove(&event.id) {
                     return Delivery::Refused("the fake refused it".to_owned());
                 }
-                if !held.events.iter().any(|kept| kept.id == event.id) {
-                    held.events.push(event.clone());
+                match held.events.iter().find(|kept| kept.id == event.id) {
+                    Some(kept)
+                        if (kept.organization_id, &kept.hash)
+                            != (event.organization_id, &event.hash) =>
+                    {
+                        return Delivery::Refused(
+                            "it holds another version of the event".to_owned(),
+                        );
+                    }
+                    Some(_) => {}
+                    None => held.events.push(event.clone()),
                 }
                 Delivery::Stored
             })

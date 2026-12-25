@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use laravel::db;
 use laravel::model::{model, update};
-use laravel::time::Timestamp;
+use laravel::time::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use crate::models::event::EventRow;
@@ -54,13 +54,19 @@ pub struct Reconciliation {
     /// Whether it holds the chain's hash for the event at `shipped`, as of now: a chain rewritten
     /// in the database since doesn't match. `true` before anything was shipped.
     pub last_matches: bool,
+    /// When the first event it doesn't hold was recorded, if that was more than a day ago and its
+    /// cursor hasn't moved since: shipping has stalled, as when the sink refuses every event.
+    pub stalled_since: Option<Timestamp>,
 }
 
 impl Reconciliation {
-    /// Whether the sink holds the events it was shipped, and the last one's hash.
+    /// Whether the sink holds the events it was shipped, and the last one's hash, and shipping
+    /// hasn't stalled.
     #[must_use]
     pub fn is_in_sync(&self) -> bool {
-        self.last_matches && u64::try_from(self.shipped).is_ok_and(|shipped| shipped == self.held)
+        self.last_matches
+            && self.stalled_since.is_none()
+            && u64::try_from(self.shipped).is_ok_and(|shipped| shipped == self.held)
     }
 }
 
@@ -172,8 +178,11 @@ pub(crate) async fn sinks(named: Option<&str>) -> laravel::Result<Vec<Arc<dyn Si
 
 /// Ships chain `organization_id` to `sink`, on the current connection.
 async fn ship(organization_id: i64, sink: &dyn Sink) -> laravel::Result<Shipped> {
-    let mut seq = cursor(sink.name(), organization_id).await?;
+    let mut seq = cursor(sink.name(), organization_id)
+        .await?
+        .map_or(0, |cursor| cursor.seq);
     let mut stored = 0;
+    let mut continued = seq == 0;
     let refused = loop {
         let events: Vec<AuditEvent> = EventRow::query()
             .filter(EventRow::organization_id.eq(organization_id) & EventRow::seq.gt(seq))
@@ -186,6 +195,16 @@ async fn ship(organization_id: i64, sink: &dyn Sink) -> laravel::Result<Shipped>
             .collect();
         if events.is_empty() {
             break None;
+        }
+        // The chain the sink holds must go on into these: a chain rewritten since it was shipped,
+        // its hashes and head recomputed, would be shipped on and pass reconcile.
+        if !continued {
+            if !holds(organization_id, sink, seq).await? {
+                break Some(format!(
+                    "it holds another hash for seq {seq} than the chain, which changed after it was shipped: run audit:verify"
+                ));
+            }
+            continued = true;
         }
         let deliveries = sink.ship(&events).await?;
         if deliveries.len() != events.len() {
@@ -223,40 +242,55 @@ async fn ship(organization_id: i64, sink: &dyn Sink) -> laravel::Result<Shipped>
     })
 }
 
+/// Whether `sink` holds the hash chain `organization_id` has for the event at seq `seq`: `false`
+/// when the chain has no event there.
+async fn holds(organization_id: i64, sink: &dyn Sink, seq: i64) -> laravel::Result<bool> {
+    let at = EventRow::query()
+        .filter(EventRow::organization_id.eq(organization_id) & EventRow::seq.eq(seq))
+        .first()
+        .await?;
+    Ok(match at {
+        Some(at) => at.hash.is_some() && sink.hash_of(organization_id, at.id).await? == at.hash,
+        None => false,
+    })
+}
+
+/// How long a sink may go without the chain's events before reconcile finds it out of sync.
+const STALL: SignedDuration = SignedDuration::from_hours(24);
+
 /// Reconciles chain `organization_id` with `sink`, on the current connection.
 async fn reconcile(organization_id: i64, sink: &dyn Sink) -> laravel::Result<Reconciliation> {
-    let shipped = cursor(sink.name(), organization_id).await?;
+    let cursor = cursor(sink.name(), organization_id).await?;
+    let shipped = cursor.as_ref().map_or(0, |cursor| cursor.seq);
     let held = sink.count(organization_id).await?;
-    let last_matches = if shipped == 0 {
-        true
-    } else {
-        let last = EventRow::query()
-            .filter(EventRow::organization_id.eq(organization_id) & EventRow::seq.eq(shipped))
-            .first()
-            .await?;
-        match last {
-            Some(last) => {
-                last.hash.is_some() && sink.hash_of(organization_id, last.id).await? == last.hash
-            }
-            None => false,
-        }
-    };
+    let last_matches = shipped == 0 || holds(organization_id, sink, shipped).await?;
+    // An event waiting for more than a day, with the cursor still as long, as a backfill's old
+    // events aren't while shipping goes on: shipping has stalled there.
+    let next = EventRow::query()
+        .filter(EventRow::organization_id.eq(organization_id) & EventRow::seq.gt(shipped))
+        .order_by(EventRow::seq)
+        .first()
+        .await?;
+    let stalled = laravel::now().timestamp() - STALL;
+    let stalled_since = next
+        .map(|next| next.created_at)
+        .filter(|at| *at < stalled && cursor.is_none_or(|cursor| cursor.updated_at < stalled));
     Ok(Reconciliation {
         organization_id,
         sink: sink.name().to_owned(),
         shipped,
         held,
         last_matches,
+        stalled_since,
     })
 }
 
-/// The last seq of chain `organization_id` that `sink` holds, `0` before its first.
-async fn cursor(sink: &str, organization_id: i64) -> laravel::Result<i64> {
-    Ok(CursorRow::query()
+/// `sink`'s cursor of chain `organization_id`, `None` before its first event.
+async fn cursor(sink: &str, organization_id: i64) -> laravel::Result<Option<CursorRow>> {
+    CursorRow::query()
         .filter(CursorRow::sink.eq(sink) & CursorRow::organization_id.eq(organization_id))
-        .value(CursorRow::seq)
-        .await?
-        .unwrap_or(0))
+        .first()
+        .await
 }
 
 /// Moves `sink`'s cursor for chain `organization_id` to `seq`, never back, as another server

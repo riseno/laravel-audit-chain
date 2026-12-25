@@ -148,15 +148,15 @@ for problem in &report.problems {
 # Ok(()) }
 ```
 
-Verify reads the chain's head, then walks from seq 1 to the head's in batches of 1,000, recomputing each event's hash and checking its link to the one before and its place. Events appended meanwhile wait for the next run, so it needs no snapshot. Then it reads the latest anchor, the highest seq and the head again, and lists the first 100 problems:
+Verify reads the chain's head, then walks every chained event up to the head's seq in batches of 1,000, recomputing each event's hash and checking its link to the one before and its place. Events appended meanwhile wait for the next run, so it needs no snapshot. Then it reads the anchors, the highest seq and the head again, and lists the first 100 problems:
 
 - `Altered`: an event's hash isn't its fields'. `BrokenLink`: its `prev_hash` isn't the hash before it. `Missing { from, to }`: seqs no event has.
-- `HeadMismatch`: the chain doesn't end where its head says. `PastHead`: events are chained past it. `HeadMissing`: the chain has events and no head.
-- `AnchorMismatch`: the latest anchor's hash isn't the chain's at its seq, so the chain was rewritten. `BehindAnchor`: the latest anchor is past the head, so the chain was cut and its head set back, or deleted.
+- `HeadMismatch`: the chain doesn't end where its head says. `PastHead`: events are chained past it. `BeforeFirst`: an event is chained below seq 1. `HeadMissing`: the chain has events and no head.
+- `AnchorMismatch`: an anchor's hash isn't the chain's at its seq, so the chain was rewritten, or the anchor's file and content disagree. `BehindAnchor`: the latest anchor is past the head, so the chain was cut and its head set back, or deleted.
 
 `report.checked` counts the events walked, `report.unchained` the imported ones not chained yet, which aren't a problem, and `report.anchor` is the anchor the chain was checked against.
 
-`audit:verify` prints a line for each chain, such as ``[Acme (`acme`)] intact: 120 events verified, anchored at seq 118.``, and each problem of a broken one, and exits 1 if any chain is broken or can't be read. For each broken chain it dispatches `ChainBroken`, inside the chain's organization: listen to it to alert operations, as [Events](#events) shows.
+`audit:verify` prints a line for each chain, such as ``[Acme (`acme`)] intact: 120 events verified, anchored at seq 118.``, and each problem of a broken one, and exits 1 if any chain is broken or can't be read. For each broken chain, and each it couldn't verify, as when a row or an anchor can't be read, it dispatches `ChainBroken`, inside the chain's organization: listen to it to alert operations, as [Events](#events) shows.
 
 ## Anchor a chain
 
@@ -173,9 +173,9 @@ let anchor = Chain::current().anchor().await?;    // None for a chain with no ev
 
 An anchor is a chain's head written out of the database's reach: its seq, its hash, its last event's ID and when it was anchored, as JSON in `audit-anchors/{organization_id}/{seq:020}.json` on the anchor disk. It's then sent to each sink, and `ChainAnchored` is dispatched. At a head that's anchored already, nothing is written, and the anchor in the file is returned. Without a disk, `chain.anchor()` is `Error::NoAnchorDisk`, and `audit:anchor` warns and succeeds.
 
-With a disk set, verify checks the chain against its latest anchor, the file with the highest seq. Its hash commits to every event up to its seq, so a rewrite of the database, every hash and the head recomputed to match, still doesn't match it. Events after it are only consistent with themselves until the next anchor: anchor daily, and ship hourly.
+With a disk set, verify checks the chain against every anchor up to its head. An anchor's hash commits to every event up to its seq, so a rewrite of the database, every hash and the head recomputed to match, still doesn't match it, and the anchors written after the rewrite, which match it, don't hide it. Events after the latest anchor are only consistent with themselves until the next one: anchor daily, and ship hourly.
 
-The disk should be one the application can write to and not delete from or overwrite: an S3 bucket with Object Lock, through laravel-rust's `s3` feature, with an IAM policy that allows `s3:PutObject`, `s3:GetObject` and `s3:ListBucket` alone. Then whoever owns the database still can't change what was anchored.
+The disk should be one the application can write to and not delete from: an S3 bucket with versioning and Object Lock in compliance mode, through laravel-rust's `s3` feature, with an IAM policy that allows `s3:PutObject`, `s3:GetObject` and `s3:ListBucket` alone. Then whoever owns the database can't delete what was anchored, and an anchor they add doesn't hide anything. A `PutObject` to an anchor's name still adds a new version, which verify reads, so the package never writes an anchor's name twice, and a name with more than one version (`aws s3api list-object-versions --prefix audit-anchors/`) was overwritten by someone else.
 
 ## Ship to a sink
 
@@ -197,9 +197,9 @@ for sink in Chain::current().reconcile().await? {  // as many events as shipped,
 # Ok(()) }
 ```
 
-A sink is another store the chains are copied to, out of the database's reach. Each has a cursor for each chain: the last seq it holds, with every seq before it. Shipping sends the events after the cursor, 500 at a time in seq order, and moves the cursor to the end of the run the sink stored. An event the sink refuses stops shipping there, to try again next time, and `shipped.refused` says why. An event it holds already, as after a crash, counts as stored, so shipping again is safe. Servers shipping at once share the cursor, which only moves forward, and one sink's failure doesn't stop the others.
+A sink is another store the chains are copied to, out of the database's reach. Each has a cursor for each chain: the last seq it holds, with every seq before it. Shipping sends the events after the cursor, 500 at a time in seq order, and moves the cursor to the end of the run the sink stored. An event the sink refuses stops shipping there, to try again next time, and `shipped.refused` says why. An event it holds already, as after a crash, counts as stored when it holds the same hash, so shipping again is safe, and is refused when it holds another. Before it sends anything, the sink must hold the chain's hash at the cursor: a chain rewritten after it was shipped isn't shipped on, so the sink keeps the copy the rewrite differs from. Servers shipping at once share the cursor, which only moves forward, and one sink's failure doesn't stop the others.
 
-Reconcile compares the events a sink holds for the chain with its cursor, and the hash it holds for the event at the cursor with the database's. A rewrite of the database, every hash and the head recomputed, doesn't match the sink's copy, and a chain deleted, cursor and all, leaves the sink holding events nothing says were shipped. `audit:reconcile` prints a line for each chain and sink, such as ``[Acme (`acme`)] elastic: in sync, 120 events to seq 120.``, dispatches `SinkOutOfSync` inside the chain's organization for each sink out of sync, and exits 1 then.
+Reconcile compares the events a sink holds for the chain with its cursor, and the hash it holds for the event at the cursor with the database's, and finds a sink a day behind out of sync: an event recorded over a day ago that it doesn't hold, with its cursor unmoved as long, as when Elastic refuses every write past its disk's flood stage. A rewrite of the database, every hash and the head recomputed, doesn't match the sink's copy, and a chain deleted, cursor and all, leaves the sink holding events nothing says were shipped. `audit:reconcile` prints a line for each chain and sink, such as ``[Acme (`acme`)] elastic: in sync, 120 events to seq 120.``, dispatches `SinkOutOfSync` inside the chain's organization for each sink out of sync, and exits 1 then.
 
 `audit:ship` and `audit:reconcile` run apart, as a reconcile while a ship runs can find the sink ahead of its cursor. A sink such as Elastic also takes the events after one it refuses, past its cursor, so reconcile reports the difference until the refused event ships. `audit:sink-setup [--sink=elastic]` prepares each sink, and is safe to run again. Without a sink, the three warn and succeed; an unknown `--sink` exits 1.
 
@@ -211,17 +211,17 @@ Any store can be a sink through the `Sink` trait: `name`, `ship`, `count`, `hash
 AUDIT_ELASTIC_HOSTS=https://audit.es.example.com:9243   # one or more, separated by commas, tried in turn
 AUDIT_ELASTIC_API_KEY=..                                 # the API key's encoded form
 AUDIT_ELASTIC_STREAM=audit-chain                         # the default
-AUDIT_ELASTIC_RETENTION_DAYS=730                         # the default; 0 keeps events for good
+AUDIT_ELASTIC_RETENTION_DAYS=0                           # the default: kept for good
 ```
 
 `ElasticSink::from_env()` reads these, and `ElasticSink::new(url).api_key(..).stream(..).retention_days(..)` sets them in code. Without a host, every call fails, rather than pass for a sink that holds the chain. Every chain ships into one data stream, apart by `organization_id`, as a `_bulk` of `create`s with each event's UUID as its `_id`: an event the stream holds already is a `409`, which counts as stored. A document is the event's JSON exactly, as an export's JSON line has it, with `@timestamp` and `doc_type: "event"` added, so an auditor checks Elastic's copy as an export: drop those and `hash`, canonicalize, and compare the SHA-256. Anchors go in as `doc_type: "anchor"`, with the `_id` `anchor-{organization_id}-{seq}`. Each call returns once what it wrote can be searched, so a reconcile straight after a ship agrees.
 
-Run `laravel audit:sink-setup` once, before the first ship: it puts a lifecycle policy (roll over at 30 days or 25 GB, and delete a backing index the retention's days after it rolled over, 730 by default, as reqit had it) and an index template that makes the stream a data stream, with keywords for the event's fields. Details are kept as they are and not indexed, since `flattened` refuses details that aren't an object, and would stop shipping at them. Without the template, the first ship makes a plain index.
+Run `laravel audit:sink-setup` once, before the first ship: it puts a lifecycle policy (roll over at 30 days or 25 GB, and with a retention, delete a backing index its days after it rolled over; none by default, as the database keeps every event) and an index template that makes the stream a data stream, with keywords for the event's fields. Details are kept as they are and not indexed, since `flattened` refuses details that aren't an object, and would stop shipping at them. Without the template, the first ship makes a plain index.
 
-The API key needs `create_doc`, `auto_configure` and `read` on the stream, and the setup needs `manage_ilm` and `manage_index_templates` too. The key goes in the `Authorization` header alone, which the HTTP client keeps out of its logs, and the sink's `Debug` redacts it.
+The API key needs `create_doc`, `auto_configure` and `read` on the stream (shipping reads the copy it carries on from, and reconcile counts), and the setup needs `manage_ilm` and `manage_index_templates` too: give the setup a key of its own. Every chain is in the one stream, so whoever reads it reads every organization's events and details: give people Kibana roles with document-level security on `organization_id`. The key goes in the `Authorization` header alone, which the HTTP client keeps out of its logs, and the sink's `Debug` redacts it.
 
 - `create` checks an `_id` within the stream's current backing index only, so an event shipped again across a rollover, as after a crash at the turn of the month, is held twice, and reconcile reports one more than shipped.
-- Once the delete phase drops a backing index, reconcile counts fewer events than shipped: keep events as long as you reconcile them, or `retention_days(0)`.
+- With a retention, once the delete phase drops a backing index, the sink no longer holds those events and reconcile counts fewer than shipped, every day after: keep events as long as you reconcile them.
 - Elastic Serverless has no index lifecycle policies, so `audit:sink-setup` fails there.
 
 ## Export
@@ -245,7 +245,7 @@ let download = Chain::current().export().download("audit.csv").await?;
 # Ok(()) }
 ```
 
-An export has the chain's events up to its head when it starts, in seq order, read 500 at a time as the file is written. Each export is recorded in the chain it exported as `audit.exported`, with `from`, `until`, `action`, `format` and `rows` in its details.
+An export has the chain's events up to its head when it starts, in seq order, read 500 at a time as the file is written. Each export is recorded in the chain it exported as `audit.exported`, with `from`, `until`, `action`, `format` and `rows` in its details, before the file is written, so there's no export without its record. Store exports on a private disk: they have every field, details included.
 
 - **CSV** has a header row: `id, seq, created_at, action, actor_type, actor_id, subject_type, subject_id, from_state, to_state, details, prev_hash, hash`, with `details` as JSON. A cell that starts with `=`, `+`, `-`, `@`, a tab or a CR gets a `'` before it, so a spreadsheet shows it rather than runs it. CSV is for reading: it can't tell an empty text from none.
 - **JSON Lines** have an event a line, with those keys and `organization_id`, exactly as the hash has them. Each line checks offline with any RFC 8785 library: drop `hash`, canonicalize, and compare the SHA-256.
@@ -278,7 +278,9 @@ let chained = chain.backfill().await?;       // after the head, in time order
 
 - **Imported events are unchained** until a backfill: no seq or hash, no lock taken. An import is all or nothing: an event that can't be recorded, or an ID that's there already, refuses the whole call. Verify counts them as `unchained`, which isn't a problem, and reading, exports and sinks leave them out.
 - **The backfill chains them after the head,** oldest first by their time, then their ID: after every event the chain has, so seq order isn't time order across the two. Events of the same second go in ID order, so give them IDs that sort to keep the other log's order.
-- **Under the head's lock, 500 a transaction:** live appends on other servers wait for a batch and go on after it, two backfills take turns, and a second run chains nothing. A chain whose head is gone refuses with `HeadMissing`, as an append does. It dispatches no `AuditRecorded`.
+- **Under the head's lock, 500 a transaction:** live appends on other servers wait for a batch and go on after it, two backfills take turns, and a second run chains nothing. A chain whose head is gone refuses with `HeadMissing`, as an append does. It dispatches no `AuditRecorded` for the imported events.
+- **Each batch is followed by `audit.backfilled`,** by the system `backfill`, with the first and last seq it chained as `from` and `to`: an imported event reads as a live one, with its own time, so the chain says which events came from another log.
+- **Whoever can write the table can import:** an unchained row is anyone's until it's chained, so run the backfill straight after your import, and check its count is the import's.
 - **The database allows the stamp once:** the trigger lets an unchained row take its seq and hashes, and refuses any change after.
 
 ## Events
@@ -302,9 +304,9 @@ impl PageOperations {
 | Event | Fields, with `organization_id` | When |
 | --- | --- | --- |
 | `AuditRecorded` | `event_id`, `seq` | Every append, inside its transaction |
-| `ChainBroken` | `problems` (how many), `first` (the first, as JSON) | `audit:verify` finds a broken chain |
+| `ChainBroken` | `problems` (how many), `first` (the first, as JSON) | `audit:verify` finds a broken chain, or can't verify one: `problems` 0 and `first` `{"problem": "unverified"}` |
 | `ChainAnchored` | `seq`, `path` | `chain.anchor()` writes an anchor |
-| `SinkOutOfSync` | `sink`, `shipped`, `held` | `audit:reconcile` finds a sink out of sync |
+| `SinkOutOfSync` | `sink`, `shipped`, `held` | `audit:reconcile` finds a sink out of sync, or a day behind |
 
 - **They're in `laravel_audit_chain::events`,** and carry IDs and counts, never an event's details, so they're safe to queue.
 - **Each runs its listeners as it's dispatched** (`#[event(at_dispatch)]`). `AuditRecorded`'s run inside the append's transaction, under the head's lock, where a listener's error undoes the append: queue what's slow. A queued listener's job is pushed once the transaction commits.
@@ -384,15 +386,21 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 | The tail cut and the head set back | A trigger refuses a head that doesn't move forward | `BehindAnchor` |
 | The head deleted | The DELETE trigger | `HeadMissing`; the next append fails closed with `Error::HeadMissing` |
 | Events added past the head | Nothing | `PastHead` |
-| The whole chain rewritten, triggers dropped and every hash and the head recomputed | Nothing in the database | `AnchorMismatch`; reconcile finds the sink's hash differs |
+| An event added before seq 1 | Nothing | `BeforeFirst` |
+| The head moved forward with a forged hash | Nothing: the trigger lets a head move forward | `Missing` and `HeadMismatch` |
+| The whole chain rewritten, triggers dropped and every hash and the head recomputed | Nothing in the database | `AnchorMismatch` at every anchor from the rewrite on, those anchored after it aside; shipping refuses to carry on from it, and reconcile finds the sink's hash differs |
+| An anchor added to the disk for a rewritten chain | Object Lock keeps the earlier anchors | `AnchorMismatch` at the earlier anchors |
+| Shipping stopped, by the sink or the schedule | Nothing | Reconcile, a day on |
+| A row or an anchor file made unreadable, to stop verify | Nothing | `ChainBroken`, as `unverified` |
 | A whole chain deleted, head and all | The DELETE trigger | `BehindAnchor`; reconcile finds the sink holding events the database doesn't |
 | An event in another organization's chain | `audit()` fails closed outside an organization; every query names `organization_id`; row-level security | `Altered`, if a row is moved between chains |
 | Numbers that hash the same but differ (integers past 2^53) | `InvalidEvent` | |
 
 What it doesn't do:
 
-- **The triggers stop mistakes, not a database owner,** who can drop them: anchors and sinks are the evidence against them. Without either, a chain proves only that it's consistent with itself.
-- **The latest anchor proves everything before it,** as its hash commits to every event up to its seq. Events after it are only consistent with themselves until the next anchor.
+- **The triggers stop mistakes, not a database owner,** who can drop them, nor anyone with the application's credentials: a purge's marker is a row they can write, which lets DELETE through. Anchors and sinks are the evidence against them. Without either, a chain proves only that it's consistent with itself.
+- **Each anchor proves everything before it,** as its hash commits to every event up to its seq. Events after the latest are only consistent with themselves until the next anchor.
+- **A sink is evidence while it's honest:** reconcile believes its count and hashes, so keep its credentials from whoever owns the database.
 - **TRUNCATE and DROP skip row triggers.** PostgreSQL could refuse TRUNCATE; MySQL and SQLite can't, so none does, and the head and the anchor catch it.
 - **The application's chain from inside an organization** runs on the central connection in a transaction of its own: with a database each, it can't commit with the organization's writes.
 

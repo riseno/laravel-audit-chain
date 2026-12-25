@@ -74,26 +74,28 @@ async fn anchor(organization_id: i64) -> laravel::Result<Option<Anchor>> {
     Ok(Some(anchor))
 }
 
-/// Chain `organization_id`'s latest anchor, the one with the highest seq, or `None` without an
-/// anchor disk or before its first anchor.
-pub(crate) async fn latest(organization_id: i64) -> laravel::Result<Option<Anchor>> {
+/// Chain `organization_id`'s anchors, oldest first, each with the seq its file's name says: none
+/// without an anchor disk. A file that isn't named as an anchor is left out, and one that is and
+/// can't be read is an error.
+pub(crate) async fn anchors(organization_id: i64) -> laravel::Result<Vec<(i64, Anchor)>> {
     let Some(disk) = disk(settings().await?.anchor_disk.as_deref())? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    // ponytail: lists all of the chain's anchors to find the highest, 365 a year when daily; keep a
-    // pointer to the latest if chains anchor far more often.
-    let files: Vec<String> = disk
+    let mut files: Vec<(i64, String)> = disk
         .files(&format!("audit-anchors/{organization_id}"))
-        .try_collect()
-        .await?;
-    let latest = files
+        .try_collect::<Vec<String>>()
+        .await?
         .into_iter()
         .filter_map(|file| Some((seq_of(&file)?, file)))
-        .max();
-    match latest {
-        Some((_, file)) => Ok(Some(disk.json(&file).await?)),
-        None => Ok(None),
+        .collect();
+    files.sort_unstable();
+    // ponytail: reads every anchor on each verify, 365 a year when daily; keep a verified-up-to
+    // mark out of the database's reach if chains anchor far more often.
+    let mut anchors = Vec::with_capacity(files.len());
+    for (seq, file) in files {
+        anchors.push((seq, disk.json(&file).await?));
     }
+    Ok(anchors)
 }
 
 fn disk(name: Option<&str>) -> laravel::Result<Option<Disk>> {

@@ -54,8 +54,12 @@ async fn imported_events_keep_their_times_and_ids_and_are_chained_after_the_head
                     (Some(2), "document.signed"),
                     (Some(3), "member.invited"),
                     (Some(4), "role.changed"),
+                    (Some(5), "audit.backfilled"),
                 ]
             );
+            // ..the batch followed by its record, which says which events were imported...
+            assert_eq!(events[4].actor_id.as_deref(), Some("backfill"));
+            assert_eq!(events[4].details, Some(json!({ "from": 3, "to": 4 })));
             assert_eq!(events[2].id, id);
             assert_eq!(events[2].created_at.to_string(), "2026-06-01T12:00:00Z");
             assert_eq!(events[2].prev_hash, live[1].hash);
@@ -71,15 +75,15 @@ async fn imported_events_keep_their_times_and_ids_and_are_chained_after_the_head
             let head = chain.head().await?.unwrap();
             assert_eq!(
                 (head.seq, head.hash, head.last_event_id),
-                (4, events[3].hash.clone().unwrap(), Some(events[3].id))
+                (5, events[4].hash.clone().unwrap(), Some(events[4].id))
             );
             let report = chain.verify().await?;
             assert!(report.is_intact(), "{:?}", report.problems);
-            assert_eq!((report.checked, report.unchained), (4, 0));
+            assert_eq!((report.checked, report.unchained), (5, 0));
 
-            // A second run has nothing to chain, and a live event goes after the backfilled ones.
+            // ..and a second run has nothing to chain, and a live event goes after them.
             assert_eq!(chain.backfill().await?, 0);
-            assert_eq!(audit("document.signed").await?.seq, Some(5));
+            assert_eq!(audit("document.signed").await?.seq, Some(6));
             Ok(())
         })
         .await
@@ -103,6 +107,7 @@ async fn events_of_the_same_second_are_chained_in_the_order_of_their_ids() {
             chain.backfill().await?;
             let ids: Vec<Uuid> = chain
                 .events()
+                .by_system("legacy")
                 .get()
                 .await?
                 .iter()
@@ -157,7 +162,20 @@ async fn a_backfill_chains_batch_after_batch() {
             assert_eq!(chain.backfill().await?, 501);
             let report = chain.verify().await?;
             assert!(report.is_intact(), "{:?}", report.problems);
-            assert_eq!((report.checked, report.unchained), (501, 0));
+            // Each batch with its record...
+            assert_eq!((report.checked, report.unchained), (503, 0));
+            let records = chain.events().action("audit.backfilled").get().await?;
+            let ranges: Vec<_> = records
+                .into_iter()
+                .filter_map(|record| record.details)
+                .collect();
+            assert_eq!(
+                ranges,
+                [
+                    json!({ "from": 1, "to": 500 }),
+                    json!({ "from": 502, "to": 502 })
+                ]
+            );
             Ok(())
         })
         .await
@@ -207,7 +225,7 @@ async fn a_chain_whose_head_is_gone_takes_no_backfill() {
 }
 
 /// Three servers append and backfill one chain at once: every live and imported event takes one
-/// place, with no gap or fork.
+/// place, with no gap or fork, and the one batch its record.
 #[tokio::test]
 async fn backfills_and_live_appends_on_three_servers_take_turns() {
     let cluster = cluster(3).await;
@@ -236,7 +254,7 @@ async fn backfills_and_live_appends_on_three_servers_take_turns() {
         .on(1, async || {
             let report = Chain::current().verify().await?;
             assert!(report.is_intact(), "{:?}", report.problems);
-            assert_eq!((report.checked, report.unchained), (117, 0));
+            assert_eq!((report.checked, report.unchained), (118, 0));
             Ok(())
         })
         .await
@@ -270,7 +288,7 @@ async fn audit_backfill_chains_each_chains_imports() {
         .command("audit:verify")
         .await
         .assert_successful()
-        .assert_error_output_contains(&format!("{chain} intact: 2 events verified."));
+        .assert_error_output_contains(&format!("{chain} intact: 3 events verified."));
     cluster
         .on(0, async || {
             record(1).await?;

@@ -124,15 +124,22 @@ async fn reads_each_items_status_as_a_delivery() {
         application_with(url, AuditChainServiceProvider::new().sink(elastic()))
     })
     .await;
-    let _http = cluster
-        .outside(async || Ok(client::fake().with("es.test/*", bulk(&[201, 409, 400]))))
-        .await
-        .unwrap();
-    let (deliveries, shipped) = cluster
+    let (deliveries, shipped, http) = cluster
         .on(0, async || {
-            let events = record(3).await?;
+            let events = record(4).await?;
+            // The stream holds the second event as it is, and another version of the third...
+            let held = |event: &AuditEvent, hash: &str| json!({ "_id": event.id, "_source": { "hash": hash } });
+            let http = client::fake()
+                .with("es.test/audit-chain/_bulk*", bulk(&[201, 409, 409, 400]))
+                .with(
+                    "es.test/audit-chain/_search",
+                    json!({ "hits": { "hits": [
+                        held(&events[1], events[1].hash.as_deref().unwrap_or_default()),
+                        held(&events[2], &"f".repeat(64)),
+                    ] } }),
+                );
             let deliveries = elastic().ship(&events).await?;
-            Ok((deliveries, Chain::current().ship().await?))
+            Ok((deliveries, Chain::current().ship().await?, http))
         })
         .await
         .unwrap();
@@ -142,18 +149,25 @@ async fn reads_each_items_status_as_a_delivery() {
         [
             Delivery::Stored,
             Delivery::Stored,
+            Delivery::Refused("409: it holds another version of the event".to_owned()),
             Delivery::Refused(refused.to_owned())
         ]
     );
-    // A 409 is an event the stream holds already, so the cursor moves past it...
+    // ..so a 409 is stored only with the same hash, which one search for the 409s checks.
     assert_eq!(
         (
             shipped[0].stored,
             shipped[0].seq,
             shipped[0].refused.as_deref()
         ),
-        (2, 2, Some(refused))
+        (2, 2, Some("409: it holds another version of the event"))
     );
+    http.assert_sent(|request| {
+        request.url().ends_with("/_search")
+            && request.data()["query"]["bool"]["filter"][2]["ids"]["values"]
+                .as_array()
+                .is_some_and(|ids| ids.len() == 2)
+    });
 }
 
 #[tokio::test]
@@ -356,8 +370,8 @@ async fn setup_puts_the_lifecycle_policy_and_then_the_index_template() {
     );
     let phases = &policy.data()["policy"]["phases"];
     assert_eq!(phases["hot"]["actions"]["rollover"]["max_age"], "30d");
-    assert_eq!(phases["delete"]["min_age"], "730d");
-    // ..and the retention as asked, none keeping events for good.
+    // Events kept for good, as the database keeps them, unless a retention is asked...
+    assert_eq!(phases["delete"], Value::Null);
     for (days, delete) in [
         (90, json!({ "min_age": "90d", "actions": { "delete": {} } })),
         (0, Value::Null),
@@ -453,7 +467,7 @@ async fn ships_reconciles_and_anchors_against_elasticsearch() {
         .on(0, async || {
             sink.setup().await?;
             sink.setup().await?;
-            let events = [
+            let mut events = vec![
                 audit("document.signed")
                     .with(json!({ "reason": "on call", "n": [1, 2.5, null, 1e300, -0.0] }))
                     .await?,
@@ -467,6 +481,9 @@ async fn ships_reconciles_and_anchors_against_elasticsearch() {
             sql("delete from audit_chain_cursors").await?;
             let again = Chain::current().ship().await?;
             let after = Chain::current().reconcile().await?;
+            // ..and one more carries on from the hash the stream holds at the cursor.
+            events.push(audit("document.signed").await?);
+            let carried = Chain::current().ship().await?;
             let anchor = anchor();
             sink.anchor(&anchor).await?;
             sink.anchor(&anchor).await?;
@@ -494,7 +511,7 @@ async fn ships_reconciles_and_anchors_against_elasticsearch() {
                 .await?
                 .json()?;
             let found = (anchors["count"].clone(), data_stream["data_streams"][0].clone());
-            Ok((shipped, reconciled, again, after, (copies, events), found))
+            Ok((shipped, reconciled, (again, carried), after, (copies, events), found))
         })
         .await;
     let _ = cluster
@@ -505,7 +522,7 @@ async fn ships_reconciles_and_anchors_against_elasticsearch() {
             Ok(())
         })
         .await;
-    let (shipped, reconciled, again, after, (copies, events), (anchors, data_stream)) =
+    let (shipped, reconciled, (again, carried), after, (copies, events), (anchors, data_stream)) =
         ran.unwrap();
     assert_eq!(anchors, 1);
     assert_eq!(data_stream["ilm_policy"], stream);
@@ -524,5 +541,9 @@ async fn ships_reconciles_and_anchors_against_elasticsearch() {
     assert!(reconciled[0].is_in_sync(), "{reconciled:?}");
     assert_eq!((again[0].stored, again[0].seq), (4, 4));
     assert_eq!((after[0].shipped, after[0].held), (4, 4));
+    assert_eq!(
+        (carried[0].stored, carried[0].seq, carried[0].refused.as_deref()),
+        (1, 5, None)
+    );
     assert_eq!(copies, events);
 }

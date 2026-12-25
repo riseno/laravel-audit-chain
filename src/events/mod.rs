@@ -20,14 +20,16 @@ pub struct AuditRecorded {
     pub seq: i64,
 }
 
-/// `audit:verify` found a chain with problems.
+/// `audit:verify` found a chain with problems, or couldn't verify it, as when a row or an anchor
+/// can't be read: an attacker who can't hide a rewrite mustn't silence the alert instead.
 #[derive(Clone, Debug, Event, Queueable)]
 #[event(at_dispatch)]
 pub struct ChainBroken {
     pub organization_id: i64,
-    /// How many problems it listed, at most 100.
+    /// How many problems it listed, at most 100, or `0` when it couldn't verify the chain.
     pub problems: usize,
-    /// The first problem, as JSON, such as `{"problem":"altered","seq":7,"id":".."}`.
+    /// The first problem, as JSON, such as `{"problem":"altered","seq":7,"id":".."}`, or
+    /// `{"problem":"unverified"}` when it couldn't verify the chain.
     pub first: serde_json::Value,
 }
 

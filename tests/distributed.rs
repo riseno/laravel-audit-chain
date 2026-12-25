@@ -223,7 +223,8 @@ async fn backfills_and_appends_across_organizations_keep_each_chain_whole() {
         .await;
     let backfilled: u64 = results.into_iter().map(Result::unwrap).sum();
     assert_eq!(backfilled, 60);
-    for (organization, checked) in [(Some(&acme), 50), (Some(&globex), 40), (None, 10)] {
+    // Each import backfilled in one batch, with its record...
+    for (organization, checked) in [(Some(&acme), 51), (Some(&globex), 41), (None, 10)] {
         let report = cluster
             .outside(async || match organization {
                 Some(organization) => organization.execute(|| Chain::current().verify()).await,
@@ -271,12 +272,12 @@ async fn every_part_at_once_on_three_servers() {
     for result in results {
         assert_eq!(result.unwrap(), []);
     }
-    // 30 appends, 10 exports' records and 40 backfilled, and without the feature the application's
-    // 10, as it's the one chain...
+    // 30 appends, 10 exports' records, 40 backfilled and their record, and without the feature
+    // the application's 10, as it's the one chain...
     let chained = if cfg!(feature = "organization") {
-        80
+        81
     } else {
-        90
+        91
     };
     let (report, found, rows, chain) = cluster
         .on(0, async || {

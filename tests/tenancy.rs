@@ -82,7 +82,7 @@ async fn each_organizations_chain_is_in_its_database_and_the_applications_in_the
         .await
         .assert_successful()
         .assert_error_output_contains("[application] intact: 1 events verified.")
-        .assert_error_output_contains("[Acme (`acme`)] intact: 3 events verified.")
+        .assert_error_output_contains("[Acme (`acme`)] intact: 4 events verified.")
         .assert_error_output_contains("[Globex (`globex`)] intact: 1 events verified.");
     let acme_head = cluster
         .outside(async || acme.execute(|| Chain::current().head()).await)
@@ -90,7 +90,7 @@ async fn each_organizations_chain_is_in_its_database_and_the_applications_in_the
         .unwrap();
     assert_eq!(
         acme_head.map(|head| (head.organization_id, head.seq)),
-        Some((acme.id, 3))
+        Some((acme.id, 4))
     );
     // Their databases go with them, rather than outlive the test...
     cluster

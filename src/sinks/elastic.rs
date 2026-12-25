@@ -1,5 +1,7 @@
 //! The Elastic sink: events and anchors in one data stream, over the framework's HTTP client.
 
+use std::collections::HashMap;
+
 use laravel::config::Env;
 use laravel::http::Method;
 use laravel::http::client::{self, PendingRequest, Response};
@@ -35,9 +37,6 @@ pub struct ElasticSink {
     retention_days: u32,
 }
 
-/// How many days the lifecycle policy keeps events by default, as reqit did.
-const RETENTION_DAYS: u32 = 730;
-
 /// Its API key stays out of logs.
 impl std::fmt::Debug for ElasticSink {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -64,14 +63,14 @@ impl ElasticSink {
             hosts: vec![host.into()],
             api_key: None,
             stream: "audit-chain".to_owned(),
-            retention_days: RETENTION_DAYS,
+            retention_days: 0,
         }
     }
 
     /// A sink as the environment says: `AUDIT_ELASTIC_HOSTS`, one or more URLs separated by
     /// commas, tried in turn when one can't be reached; `AUDIT_ELASTIC_API_KEY`, the API key's
     /// encoded form; `AUDIT_ELASTIC_STREAM`, `audit-chain` by default; and
-    /// `AUDIT_ELASTIC_RETENTION_DAYS`, as [`retention_days`](Self::retention_days) takes it, 730 by
+    /// `AUDIT_ELASTIC_RETENTION_DAYS`, as [`retention_days`](Self::retention_days) takes it, none by
     /// default. Without a host, every call fails, so a missing setting can't pass for a sink that
     /// holds the chain.
     ///
@@ -94,9 +93,7 @@ impl ElasticSink {
             stream: env
                 .get("AUDIT_ELASTIC_STREAM")
                 .unwrap_or_else(|| "audit-chain".to_owned()),
-            retention_days: env
-                .get("AUDIT_ELASTIC_RETENTION_DAYS")
-                .unwrap_or(RETENTION_DAYS),
+            retention_days: env.get("AUDIT_ELASTIC_RETENTION_DAYS").unwrap_or_default(),
         }
     }
 
@@ -122,12 +119,13 @@ impl ElasticSink {
     }
 
     /// How many days the stream's lifecycle policy keeps events, counted from when their backing
-    /// index rolled over, 730 by default; `0` keeps them for good. `audit:sink-setup` puts it.
-    /// From then on, reconcile finds the sink holding fewer events than were shipped, so keep
-    /// them as long as the chain is verified against them.
+    /// index rolled over; `0`, the default, keeps them for good, as the database does.
+    /// `audit:sink-setup` puts it. Once it deletes an index, the sink no longer holds the copy a
+    /// rewrite of those events would differ from, and reconcile finds it holding fewer events than
+    /// were shipped, every day after.
     ///
     /// ```
-    /// let sink = laravel_audit_chain::sinks::ElasticSink::new("http://localhost:9200").retention_days(0);
+    /// let sink = laravel_audit_chain::sinks::ElasticSink::new("http://localhost:9200").retention_days(730);
     /// ```
     #[must_use]
     pub fn retention_days(mut self, days: u32) -> Self {
@@ -176,16 +174,46 @@ impl ElasticSink {
         .into()
     }
 
-    /// A query for the stream's events of chain `organization_id`, or for its event `id` alone.
-    fn events_of(organization_id: i64, id: Option<Uuid>) -> Value {
+    /// A query for the stream's events of chain `organization_id`, or for its events `ids` alone.
+    fn events_of(organization_id: i64, ids: &[Uuid]) -> Value {
         let mut filter = vec![
             json!({ "term": { "organization_id": organization_id } }),
             json!({ "term": { "doc_type": "event" } }),
         ];
-        if let Some(id) = id {
-            filter.push(json!({ "ids": { "values": [id] } }));
+        if !ids.is_empty() {
+            filter.push(json!({ "ids": { "values": ids } }));
         }
         json!({ "bool": { "filter": filter } })
+    }
+
+    /// The hashes the stream holds for chain `organization_id`'s events `ids`, by ID: two for an
+    /// event held twice, as across a rollover.
+    async fn held(
+        &self,
+        organization_id: i64,
+        ids: &[Uuid],
+    ) -> laravel::Result<HashMap<String, Vec<Option<String>>>> {
+        let mut held: HashMap<String, Vec<Option<String>>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(held);
+        }
+        let query = json!({
+            // Elastic's most for a search, as each of a batch's 500 IDs may be held twice...
+            "size": 10_000,
+            "_source": ["hash"],
+            "query": Self::events_of(organization_id, ids),
+        });
+        let path = format!("/{}/_search", self.stream);
+        let response = self
+            .send(Method::POST, &path, |request| request.json(&query))
+            .await?;
+        let body: Value = self.successful(response)?.json()?;
+        for hit in body["hits"]["hits"].as_array().into_iter().flatten() {
+            held.entry(hit["_id"].as_str().unwrap_or_default().to_owned())
+                .or_default()
+                .push(hit["_source"]["hash"].as_str().map(str::to_owned));
+        }
+        Ok(held)
     }
 }
 
@@ -218,18 +246,44 @@ impl Sink for ElasticSink {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        // ..and a 409 is an event it holds already, stored if it holds the same hash...
+        let replayed: Vec<Uuid> = items
+            .iter()
+            .zip(events)
+            .filter(|(item, _)| item["create"]["status"] == 409)
+            .map(|(_, event)| event.id)
+            .collect();
+        let organization_id = events.first().map_or(0, |event| event.organization_id);
+        let held = self.held(organization_id, &replayed).await?;
+        let same = |event: Option<&AuditEvent>| {
+            event.is_some_and(|event| {
+                held.get(&event.id.to_string())
+                    .is_some_and(|hashes| hashes.iter().all(|hash| *hash == event.hash))
+            })
+        };
         Ok(items
             .iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(i, item)| {
                 let item = &item["create"];
                 match item["status"].as_u64() {
-                    // ..and a 409 is an event it holds already.
-                    Some(201 | 409) => Delivery::Stored,
+                    Some(201) => Delivery::Stored,
+                    Some(409) if same(events.get(i)) => Delivery::Stored,
+                    Some(409) => {
+                        Delivery::Refused("409: it holds another version of the event".to_owned())
+                    }
+                    // ..and a reason is kept short of the field's value Elastic quotes after it,
+                    // which can be the event's details, so they stay out of output and logs.
                     status => Delivery::Refused(format!(
                         "{} {}: {}",
                         status.unwrap_or_default(),
                         item["error"]["type"].as_str().unwrap_or("unknown"),
-                        item["error"]["reason"].as_str().unwrap_or_default()
+                        item["error"]["reason"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .split(". Preview of field's value")
+                            .next()
+                            .unwrap_or_default()
                     )),
                 }
             })
@@ -237,7 +291,7 @@ impl Sink for ElasticSink {
     }
 
     async fn count(&self, organization_id: i64) -> laravel::Result<u64> {
-        let query = json!({ "query": Self::events_of(organization_id, None) });
+        let query = json!({ "query": Self::events_of(organization_id, &[]) });
         let path = format!("/{}/_count", self.stream);
         let response = self
             .send(Method::POST, &path, |request| request.json(&query))
@@ -257,7 +311,7 @@ impl Sink for ElasticSink {
         let query = json!({
             "size": 1,
             "_source": ["hash"],
-            "query": Self::events_of(organization_id, Some(event)),
+            "query": Self::events_of(organization_id, &[event]),
         });
         let path = format!("/{}/_search", self.stream);
         let response = self

@@ -4,11 +4,11 @@ use laravel::db;
 use laravel::model::{Model, update};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::chain::events::named;
 use crate::chain::hash::{hash, to_the_second};
-use crate::chain::record::{ATTEMPTS, Draft, insert, lock_head, move_head};
+use crate::chain::record::{ATTEMPTS, Draft, append, insert, lock_head, move_head};
 use crate::models::event::EventRow;
 use crate::{AuditEvent, Chain};
 
@@ -186,7 +186,10 @@ impl Chain {
     /// chain's head, and returns how many it chained: none when they all are. They take their
     /// places after every event the chain has, so seq order isn't time order across the two.
     /// Each batch of 500 is chained under the head's lock, in a transaction, so live appends on
-    /// other servers wait for it and go on after it, and two backfills at once take turns.
+    /// other servers wait for it and go on after it, and two backfills at once take turns. Each
+    /// batch is followed by an `audit.backfilled` event, by the system `backfill`, with the first
+    /// and last seq it chained as `from` and `to` in its details: imported events read as live
+    /// ones, and the chain says which they are.
     ///
     /// ```no_run
     /// # async fn example() -> laravel::Result<()> {
@@ -226,6 +229,7 @@ async fn backfill(organization_id: i64) -> laravel::Result<u64> {
                 return Ok(0);
             };
             let count = rows.len() as u64;
+            let from = head.seq + 1;
             for row in rows {
                 let mut event = AuditEvent::from(row);
                 event.seq = Some(head.seq + 1);
@@ -240,7 +244,17 @@ async fn backfill(organization_id: i64) -> laravel::Result<u64> {
                 head.seq += 1;
                 head.hash = digest;
             }
-            move_head(organization_id, head.seq, head.hash, last).await?;
+            let to = head.seq;
+            move_head(organization_id, to, head.hash, last).await?;
+            // The chain says which of its events came from another log, as their times can't...
+            let record = Draft {
+                action: "audit.backfilled".to_owned(),
+                actor_type: Some("system".to_owned()),
+                actor_id: Some("backfill".to_owned()),
+                details: Some(json!({ "from": from, "to": to })),
+                ..Draft::default()
+            };
+            append(organization_id, &record).await?;
             Ok(count)
         })
         .await?;

@@ -178,7 +178,7 @@ impl Draft {
 
 /// Appends `draft` to chain `organization_id` on the current connection: inside the caller's
 /// transaction, if any, so it commits or rolls back with what it records.
-async fn append(organization_id: i64, draft: &Draft) -> laravel::Result<AuditEvent> {
+pub(crate) async fn append(organization_id: i64, draft: &Draft) -> laravel::Result<AuditEvent> {
     db::transaction_with_attempts(ATTEMPTS, async |_| {
         let head = lock_head(organization_id).await?;
         let seq = head.seq + 1;
