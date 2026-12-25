@@ -542,7 +542,11 @@ async fn ships_reconciles_and_anchors_against_elasticsearch() {
     assert_eq!((again[0].stored, again[0].seq), (4, 4));
     assert_eq!((after[0].shipped, after[0].held), (4, 4));
     assert_eq!(
-        (carried[0].stored, carried[0].seq, carried[0].refused.as_deref()),
+        (
+            carried[0].stored,
+            carried[0].seq,
+            carried[0].refused.as_deref()
+        ),
         (1, 5, None)
     );
     assert_eq!(copies, events);
