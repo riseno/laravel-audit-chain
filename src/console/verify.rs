@@ -3,7 +3,7 @@
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
-use super::Chains;
+use super::{Chains, count, describe};
 use crate::events::ChainBroken;
 
 /// Verify each audit chain: every hash recomputed, every link and place checked, the head where
@@ -66,24 +66,28 @@ impl Verify {
                         n => format!(", {n} imported not yet chained: run audit:backfill"),
                     };
                     console.info(format!(
-                        "[{chain}] intact: {} events verified{anchored}{unchained}.",
-                        report.checked
+                        "[{chain}] intact: {} verified{anchored}{unchained}.",
+                        count(report.checked, "event")
                     ));
                 }
                 Ok(report) => {
                     failed = true;
                     console.error(format!(
-                        "[{chain}] BROKEN: {} problems, {} events walked.",
-                        report.problems.len(),
-                        report.checked
+                        "[{chain}] BROKEN: {}, {} walked.",
+                        count(report.problems.len() as u64, "problem"),
+                        count(report.checked, "event")
                     ));
                     for problem in &report.problems {
                         console.error(format!("  {problem}"));
                     }
+                    console.error(BROKEN);
                 }
                 Err(error) => {
                     failed = true;
-                    console.error(format!("[{chain}] couldn't be verified: {error}"));
+                    console.error(format!(
+                        "[{chain}] couldn't be verified: {}",
+                        describe(&error)
+                    ));
                 }
             }
             if let Err(error) = alerted {
@@ -93,6 +97,9 @@ impl Verify {
         Ok(u8::from(failed))
     }
 }
+
+/// What to do about a broken chain.
+const BROKEN: &str = "  Next: find what changed by comparing the chain with a backup or a sink's copy (each anchor vouches for the events up to its seq), restore its rows from the one that matches, and find out who could write them.";
 
 pub(crate) fn register(app: &mut Registrar) {
     app.commands().add::<Verify>();

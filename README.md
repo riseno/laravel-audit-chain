@@ -14,7 +14,7 @@ A tamper-evident audit log for [Laravel Rust](https://github.com/laravel/rust-fr
 // Setup: src/app.rs
 providers.add(
     AuditChainServiceProvider::new()
-        .anchor_disk("audit-anchors")              // a bucket with Object Lock, or AUDIT_ANCHOR_DISK
+        .anchor_disk("anchors")                    // a bucket with Object Lock, or AUDIT_ANCHOR_DISK
         .sink(ElasticSink::from_env()),            // AUDIT_ELASTIC_HOSTS, _API_KEY and _STREAM
 );
 
@@ -30,7 +30,7 @@ Chain::platform().record("organization.suspended").by_system("ops").await?; // t
 // Verify, anchor and ship: the schedule runs them daily, daily and hourly
 let report = Chain::current().verify().await?;     // every hash, link and place, the head, the anchor
 assert!(report.is_intact(), "{:?}", report.problems);
-Chain::current().anchor().await?;                  // audit-anchors/{organization}/{seq}.json
+Chain::current().anchor().await?;                  // audit-anchors/{organization}/{seq}.json on it
 Chain::current().ship().await?;                    // to each sink, from its cursor
 # Ok(()) }
 ```
@@ -108,7 +108,7 @@ Chain::platform().record("plugin.published").by_system("ops@cli").await?;
 
 - **Who and what:** `by(&model)` and `on(&model)` take any model, kept as its morph name and its key as text, whatever the key's type; `by_system(name)` and `subject(type, id)` are for what isn't one. `from(..)` and `to(..)` name a state change, and `with(json)` any details.
 - **The chain:** `audit(..)` records in the current chain, the current organization's with the `organization` feature, where it fails with `NoCurrentOrganization` outside one, else the application's. `Chain::platform()` is the application's chain from anywhere.
-- **Refused before anything is written,** as `Error::InvalidEvent`: an action of 1 to 100 characters, types and states up to 100, IDs up to 255, no NUL anywhere, and no integer in details past ±(2^53 − 1), as the hash reads numbers as doubles: store bigger ones as strings.
+- **Refused before anything is written,** as `Error::InvalidEvent`: an action of 1 to 100 characters, types and states up to 100, IDs up to 255, no NUL anywhere, and no integer in details past ±(2^53 − 1), as the hash reads numbers as doubles: store bigger ones as strings. Its `reason` names the rule broken, and its hint what to do about it.
 - **The time** is the application clock's, `laravel::now()`, to the second, so it hashes the same whatever the database keeps. Order is by seq.
 - **The append locks the chain's head** for the rest of its transaction, takes the next seq, hashes, inserts and moves the head. Inside your transaction, it commits or rolls back with what you changed; otherwise it's a transaction of its own, retried 5 times if the database makes it a deadlock's victim. As appends to one chain take turns, an event recorded early in a long transaction holds the others back: record late, or keep transactions short.
 
@@ -119,9 +119,11 @@ Chain::platform().record("plugin.published").by_system("ops@cli").await?;
 # #[laravel::model::model] pub struct User { pub id: u64 }
 # #[laravel::model::model] pub struct Request { pub id: laravel::str::Uuid }
 # async fn example(member: User, request: Request, from: laravel::time::Timestamp, until: laravel::time::Timestamp, id: laravel::str::Uuid) -> laravel::Result<()> {
+# use laravel::time::civil::date;
 let chain = Chain::current();
 let trail = chain.events().on(&request).latest().paginate(20).await?;   // a model's trail, newest first
 let approved = chain.events().by(&member).action("request.approved").between(from, until).get().await?;
+let january = chain.events().between_days(date(2027, 1, 1), date(2027, 1, 31)).get().await?; // UTC
 
 if let Some(event) = chain.events().find(id).await? {                   // Option<AuditEvent>
     let theirs = event.actor_is(&member);
@@ -131,9 +133,9 @@ let head = chain.head().await?;                                          // its 
 # Ok(()) }
 ```
 
-- **Filters:** `by(&model)` or `by_system(name)`, `on(&model)` or `subject(type, id)`, `action(..)`, `between(from, until)` with both ends included, and `after_seq(n)`. **Order:** `oldest()`, the default, or `latest()`, by seq. Then `get()` (with `limit(n)`), `first()`, `find(id)` or `paginate(per_page)`, which reads the request's `page`.
+- **Filters:** `by(&model)` or `by_system(name)`, `on(&model)` or `subject(type, id)`, `action(..)`, `between(from, until)` with both ends included, `between_days(first, last)` for whole days in UTC, as the application's clock is, and `after_seq(n)`. **Order:** `oldest()`, the default, or `latest()`, by seq. Then `get()` (with `limit(n)`), `first()`, `find(id)` or `paginate(per_page)`, which reads the request's `page`.
 - **The chained events:** an imported one shows once it's backfilled. The chain is the one `events()` was called on, so an organization reads its own.
-- **The models back:** `find_actor_in(query)` and `find_subject_in(query)` read them with the query you read that model with, `Member::scoped()` for a laravel-organization scoped model, which finds it in the current organization alone. `None` for the system, another kind of model, or one that's gone.
+- **The models back:** `find_actor_in(query)` and `find_subject_in(query)` read them with the query you read that model with, `Member::scoped()` for a laravel-organization scoped model, which finds it in the current organization alone. `None` for the system, another kind of model, or one that's gone. With a database each, a central model such as `User` is read on the central connection, as laravel-organization reads it: `central(|| event.find_actor_in(User::query())).await?`.
 
 ## Verify a chain
 
@@ -156,22 +158,22 @@ Verify reads the chain's head, then walks every chained event up to the head's s
 
 `report.checked` counts the events walked, `report.unchained` the imported ones not chained yet, which aren't a problem, and `report.anchor` is the anchor the chain was checked against.
 
-`audit:verify` prints a line for each chain, such as ``[Acme (`acme`)] intact: 120 events verified, anchored at seq 118.``, and each problem of a broken one, and exits 1 if any chain is broken or can't be read. For each broken chain, and each it couldn't verify, as when a row or an anchor can't be read, it dispatches `ChainBroken`, inside the chain's organization: listen to it to alert operations, as [Events](#events) shows.
+`audit:verify` prints a line for each chain, such as ``[Acme (`acme`)] intact: 120 events verified, anchored at seq 118.``, and each problem of a broken one with what to do next, and exits 1 if any chain is broken or can't be read; an anchor file that can't be read is named, with how to restore it. For each broken chain, and each it couldn't verify, as when a row or an anchor can't be read, it dispatches `ChainBroken`, inside the chain's organization: listen to it to alert operations, as [Events](#events) shows.
 
 ## Anchor a chain
 
 ```rust,no_run
 # use laravel_audit_chain::prelude::*;
 # async fn example(providers: &mut laravel::foundation::Providers) -> laravel::Result<()> {
-// Setup: src/app.rs, or AUDIT_ANCHOR_DISK=audit-anchors
-providers.add(AuditChainServiceProvider::new().anchor_disk("audit-anchors"));
+// Setup: src/app.rs, or AUDIT_ANCHOR_DISK=anchors
+providers.add(AuditChainServiceProvider::new().anchor_disk("anchors"));
 
 let anchor = Chain::current().anchor().await?;    // None for a chain with no events yet
 // laravel audit:anchor [--organization=acme] [--platform]
 # Ok(()) }
 ```
 
-An anchor is a chain's head written out of the database's reach: its seq, its hash, its last event's ID and when it was anchored, as JSON in `audit-anchors/{organization_id}/{seq:020}.json` on the anchor disk. It's then sent to each sink, and `ChainAnchored` is dispatched. At a head that's anchored already, nothing is written, and the anchor in the file is returned. Without a disk, `chain.anchor()` is `Error::NoAnchorDisk`, and `audit:anchor` warns and succeeds.
+An anchor is a chain's head written out of the database's reach: its seq, its hash, its last event's ID and when it was anchored, as JSON in `audit-anchors/{organization_id}/{seq:020}.json` on the anchor disk: the `audit-anchors/` prefix is the same whatever the disk is named. It's then sent to each sink, and `ChainAnchored` is dispatched. At a head that's anchored already, nothing is written, and the anchor in the file is returned. Without a disk, `chain.anchor()` is `Error::NoAnchorDisk`, and `audit:anchor` warns and succeeds.
 
 With a disk set, verify checks the chain against every anchor up to its head. An anchor's hash commits to every event up to its seq, so a rewrite of the database, every hash and the head recomputed to match, still doesn't match it, and the anchors written after the rewrite, which match it, don't hide it. Events after the latest anchor are only consistent with themselves until the next one: anchor daily, and ship hourly.
 
@@ -199,7 +201,7 @@ for sink in Chain::current().reconcile().await? {  // as many events as shipped,
 
 A sink is another store the chains are copied to, out of the database's reach. Each has a cursor for each chain: the last seq it holds, with every seq before it. Shipping sends the events after the cursor, 500 at a time in seq order, and moves the cursor to the end of the run the sink stored. An event the sink refuses stops shipping there, to try again next time, and `shipped.refused` says why. An event it holds already, as after a crash, counts as stored when it holds the same hash, so shipping again is safe, and is refused when it holds another. Before it sends anything, the sink must hold the chain's hash at the cursor: a chain rewritten after it was shipped isn't shipped on, so the sink keeps the copy the rewrite differs from. Servers shipping at once share the cursor, which only moves forward, and one sink's failure doesn't stop the others.
 
-Reconcile compares the events a sink holds for the chain with its cursor, and the hash it holds for the event at the cursor with the database's, and finds a sink a day behind out of sync: an event recorded over a day ago that it doesn't hold, with its cursor unmoved as long, as when Elastic refuses every write past its disk's flood stage. A rewrite of the database, every hash and the head recomputed, doesn't match the sink's copy, and a chain deleted, cursor and all, leaves the sink holding events nothing says were shipped. `audit:reconcile` prints a line for each chain and sink, such as ``[Acme (`acme`)] elastic: in sync, 120 events to seq 120.``, dispatches `SinkOutOfSync` inside the chain's organization for each sink out of sync, and exits 1 then.
+Reconcile compares the events a sink holds for the chain with its cursor, and the hash it holds for the event at the cursor with the database's, and finds a sink a day behind out of sync: an event recorded over a day ago that it doesn't hold, with its cursor unmoved as long, as when Elastic refuses every write past its disk's flood stage. A rewrite of the database, every hash and the head recomputed, doesn't match the sink's copy, and a chain deleted, cursor and all, leaves the sink holding events nothing says were shipped. `audit:reconcile` prints a line for each chain and sink, such as ``[Acme (`acme`)] elastic: in sync, 120 events to seq 120.``, and for a sink out of sync what to do next, dispatches `SinkOutOfSync` inside the chain's organization for each sink out of sync, and exits 1 then.
 
 `audit:ship` and `audit:reconcile` run apart, as a reconcile while a ship runs can find the sink ahead of its cursor. A sink such as Elastic also takes the events after one it refuses, past its cursor, so reconcile reports the difference until the refused event ships. `audit:sink-setup [--sink=elastic]` prepares each sink, and is safe to run again. Without a sink, the three warn and succeed; an unknown `--sink` exits 1.
 
@@ -214,7 +216,7 @@ AUDIT_ELASTIC_STREAM=audit-chain                         # the default
 AUDIT_ELASTIC_RETENTION_DAYS=0                           # the default: kept for good
 ```
 
-`ElasticSink::from_env()` reads these, and `ElasticSink::new(url).api_key(..).stream(..).retention_days(..)` sets them in code. Without a host, every call fails, rather than pass for a sink that holds the chain. Every chain ships into one data stream, apart by `organization_id`, as a `_bulk` of `create`s with each event's UUID as its `_id`: an event the stream holds already is a `409`, which counts as stored. A document is the event's JSON exactly, as an export's JSON line has it, with `@timestamp` and `doc_type: "event"` added, so an auditor checks Elastic's copy as an export: drop those and `hash`, canonicalize, and compare the SHA-256. Anchors go in as `doc_type: "anchor"`, with the `_id` `anchor-{organization_id}-{seq}`. Each call returns once what it wrote can be searched, so a reconcile straight after a ship agrees.
+`ElasticSink::from_env()` reads these from the application's environment as the provider configures it, so `.env`, the process's and a test's `with_env(..)` all reach it, and invalid days stop the application at startup, as other settings do. `ElasticSink::new(url).api_key(..).stream(..).retention_days(..)` sets them in code, and after `from_env()` those setters go over the environment's. Without a host, every call fails, rather than pass for a sink that holds the chain. Every chain ships into one data stream, apart by `organization_id`, as a `_bulk` of `create`s with each event's UUID as its `_id`: an event the stream holds already is a `409`, which counts as stored. A document is the event's JSON exactly, as an export's JSON line has it, with `@timestamp` and `doc_type: "event"` added, so an auditor checks Elastic's copy as an export: drop those and `hash`, canonicalize, and compare the SHA-256. Anchors go in as `doc_type: "anchor"`, with the `_id` `anchor-{organization_id}-{seq}`. Each call returns once what it wrote can be searched, so a reconcile straight after a ship agrees.
 
 Run `laravel audit:sink-setup` once, before the first ship: it puts a lifecycle policy (roll over at 30 days or 25 GB, and with a retention, delete a backing index its days after it rolled over; none by default, as the database keeps every event) and an index template that makes the stream a data stream, with keywords for the event's fields. Details are kept as they are and not indexed, since `flattened` refuses details that aren't an object, and would stop shipping at them. Without the template, the first ship makes a plain index.
 
@@ -232,7 +234,7 @@ The API key needs `create_doc`, `auto_configure` and `read` on the stream (shipp
 # async fn example(member: impl laravel::model::Model, from: Timestamp, until: Timestamp) -> laravel::Result<()> {
 let rows = Chain::current()
     .export()
-    .between(from, until)                          // both included, as events() reads it
+    .between(from, until)                          // both included, or between_days(first, last)
     .action("request.approved")                    // one action's alone
     .by(&member)                                   // who exported it, for the record
     .json()                                        // JSON Lines; CSV unless asked
@@ -250,9 +252,9 @@ An export has the chain's events up to its head when it starts, in seq order, re
 - **CSV** has a header row: `id, seq, created_at, action, actor_type, actor_id, subject_type, subject_id, from_state, to_state, details, prev_hash, hash`, with `details` as JSON. A cell that starts with `=`, `+`, `-`, `@`, a tab or a CR gets a `'` before it, so a spreadsheet shows it rather than runs it. CSV is for reading: it can't tell an empty text from none.
 - **JSON Lines** have an event a line, with those keys and `organization_id`, exactly as the hash has them. Each line checks offline with any RFC 8785 library: drop `hash`, canonicalize, and compare the SHA-256.
 
-`laravel audit:export --from=2027-01-01 --to=2027-03-31 [--organization=acme|--platform] [--action=..] [--format=csv|json] [--disk=local] [--path=..]` exports one chain, from the first day to the last in the application's time zone, to `exports/audit-{chain}-{from}-{to}.csv` (or `.jsonl`) on the disk. With the `organization` feature it needs `--organization` or `--platform`. Its record names the actor `{user}@cli`, as the operating system names the user.
+`laravel audit:export --from=2027-01-01 --to=2027-03-31 [--organization=acme|--platform] [--action=..] [--format=csv|json] [--disk=local] [--path=..]` exports one chain, from the first day to the last in UTC, as `between_days` reads them, to `exports/audit-{chain}-{from}-{to}.csv` (or `.jsonl`) on the disk. With the `organization` feature it needs `--organization` or `--platform`. Its record names the actor `{user}@cli`, as the operating system names the user.
 
-A download is read after the handler returns. With laravel-organization's row-level security, which holds a request's queries to its transaction, it fails closed: store the export and send the file instead.
+A download is read after the handler returns. With row-level security on the package's tables, which holds a request's queries to its transaction, `download` is `Error::DownloadUnderRowLevelSecurity` before anything is recorded or sent: store the export and send the file instead, `storage::disk(..)?.download(path)`.
 
 ## Import and backfill
 
@@ -276,8 +278,8 @@ let chained = chain.backfill().await?;       // after the head, in time order
 # Ok(()) }
 ```
 
-- **Imported events are unchained** until a backfill: no seq or hash, no lock taken. An import is all or nothing: an event that can't be recorded, or an ID that's there already, refuses the whole call. Verify counts them as `unchained`, which isn't a problem, and reading, exports and sinks leave them out.
-- **The backfill chains them after the head,** oldest first by their time, then their ID: after every event the chain has, so seq order isn't time order across the two. Events of the same second go in ID order, so give them IDs that sort to keep the other log's order.
+- **Imported events are unchained** until a backfill: no seq or hash, no lock taken. An import is all or nothing: an event that can't be recorded, or an ID that's there already, refuses the whole call, the second as `Error::IdTaken` naming the ID, a `409`. Verify counts them as `unchained`, which isn't a problem, and reading, exports and sinks leave them out.
+- **The backfill chains them after the head,** oldest first by their time, then in the order they were imported in, across imports too, whatever their IDs: after every event the chain has, so seq order isn't time order across the two. Imports that run at once keep each their own order.
 - **Under the head's lock, 500 a transaction:** live appends on other servers wait for a batch and go on after it, two backfills take turns, and a second run chains nothing. A chain whose head is gone refuses with `HeadMissing`, as an append does. It dispatches no `AuditRecorded` for the imported events.
 - **Each batch is followed by `audit.backfilled`,** by the system `backfill`, with the first and last seq it chained as `from` and `to`: an imported event reads as a live one, with its own time, so the chain says which events came from another log.
 - **Whoever can write the table can import:** an unchained row is anyone's until it's chained, so run the backfill straight after your import, and check its count is the import's.
@@ -330,7 +332,10 @@ match audit(name).by_system("importer").await {
 | Error | Status | Code | When |
 | --- | --- | --- | --- |
 | `HeadMissing` | 500 | `audit.head_missing` | The chain has events and no head: an append or a backfill fails closed rather than start it over |
-| `InvalidEvent` | 422 | `audit.invalid_event` | An event that can't be recorded as it is |
+| `InvalidEvent` | 422 | `audit.invalid_event` | An event that can't be recorded as it is: its `reason`, and the hint what to do |
+| `IdTaken` | 409 | `audit.id_taken` | An imported event's ID is another event's, as when an import runs again: nothing of the import is recorded |
+| `UnreadableAnchor` | 500 | `audit.unreadable_anchor` | Verify can't read an anchor file: its message names it, and the hint says how to restore it |
+| `DownloadUnderRowLevelSecurity` | 500 | `audit.download_under_row_level_security` | `download` with row-level security on the package's tables: store the export and send the file |
 | `NoAnchorDisk` | 500 | `audit.no_anchor_disk` | `chain.anchor()` with no anchor disk set |
 | `UnknownSink` | 500 | `audit.unknown_sink` | `--sink` names no sink |
 | `Sink` | 502 | `audit.sink` | A sink failed: its message names the sink, and its `reason` is for logs |
@@ -382,7 +387,7 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 | A chained event changed | A trigger refuses the UPDATE, on all three databases | `Altered`; with its hash recomputed, `BrokenLink` at the next event, or `HeadMismatch` at the last |
 | Events swapped, or one inserted in the middle | The trigger; `unique (organization_id, seq)` | `Altered` (the seq is hashed), `BrokenLink`, `Missing` |
 | Events deleted from the middle | A trigger refuses the DELETE | `Missing` and `BrokenLink` |
-| The tail cut | The DELETE trigger | `HeadMismatch` |
+| The tail cut | The DELETE trigger | `Missing` up to the head's seq, and `HeadMismatch` |
 | The tail cut and the head set back | A trigger refuses a head that doesn't move forward | `BehindAnchor` |
 | The head deleted | The DELETE trigger | `HeadMissing`; the next append fails closed with `Error::HeadMissing` |
 | Events added past the head | Nothing | `PastHead` |
@@ -406,21 +411,34 @@ What it doesn't do:
 
 ## How it's hashed
 
-Each event's `hash` is the SHA-256, as hex, of its other columns as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON: `action`, `actor_id`, `actor_type`, `created_at` (to the second, as `2027-01-04T09:00:00Z`), `details`, `from_state`, `id`, `organization_id`, `prev_hash`, `seq`, `subject_id`, `subject_type` and `to_state`. `prev_hash` is the hash of the event before it, 64 zeros for the first, so an exported line is checked with any JCS library: drop `hash`, canonicalize, hash. The details are hashed as they're stored, and integers in them past ±(2^53 − 1) are refused, as JCS reads numbers as doubles.
+Each event's `hash` is the SHA-256, as hex, of its other fields as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON: `action`, `actor_id`, `actor_type`, `created_at` (to the second, as `2027-01-04T09:00:00Z`), `details`, `from_state`, `id`, `organization_id`, `prev_hash`, `seq`, `subject_id`, `subject_type` and `to_state`. `prev_hash` is the hash of the event before it, 64 zeros for the first, so an exported line is checked with any JCS library: drop `hash`, canonicalize, hash. The details are hashed as they're stored, and integers in them past ±(2^53 − 1) are refused, as JCS reads numbers as doubles.
 
 ## Test your app
 
 ```rust,no_run
 # use laravel_audit_chain::prelude::*;
 # use laravel_audit_chain::events::ChainAnchored;
+# use laravel_audit_chain::sinks::{self, FakeSink};
 # use laravel::testing::prelude::*;
-# async fn example(providers: &mut laravel::foundation::Providers) -> laravel::Result<()> {
-// The provider your test application gets
-let sink = laravel_audit_chain::sinks::fake();     // keeps what it's shipped, in memory
-providers.add(AuditChainServiceProvider::new().anchor_disk("s3").sink(sink.clone()));
+# fn configure() -> laravel::foundation::ApplicationBuilder { laravel::Application::configure() }
+// src/testing.rs: the application your tests get, with the fake in its container
+pub fn create() -> Application {
+    let sink = sinks::fake();                      // keeps what it's shipped, in memory
+    let provider = AuditChainServiceProvider::new().anchor_disk("anchors").sink(sink.clone());
+    configure()
+        .with_providers(|providers| {
+            providers.add(provider);
+        })
+        .with_services(move |app| {
+            app.instance(sink);
+        })
+        .create()
+}
 
-// In the test, before anything reads a disk
-let anchors = laravel::storage::fake("s3")?;
+// A #[laravel::test], before anything reads the disk
+# async fn example(app: Application) -> laravel::Result<()> {
+let sink = app.resolve::<FakeSink>().await;        // the provider's, as clones share what it holds
+let anchors = laravel::storage::fake("anchors")?;
 let events = laravel::event::fake();
 audit("document.signed").by_system("tests").await?;
 Chain::current().anchor().await?;
@@ -431,7 +449,7 @@ events.assert_dispatched::<ChainAnchored>();
 # Ok(()) }
 ```
 
-- **`sinks::fake()`** holds each event once, as a sink should, and `sink.refuse(event.id)` makes it refuse that event the next time it's shipped. `.named("archive")` gives a second one cursors of its own.
+- **`sinks::fake()`** holds each event once, as a sink should, and `sink.refuse(event.id)` makes it refuse that event the next time it's shipped. `.named("archive")` gives a second one cursors of its own. Its clones share what it holds, so the one in the container is the provider's.
 - **The package reads `laravel::now()`,** so `app.travel_to(..)` moves when events are recorded.
 - **`laravel::event::fake()`** records the events and runs none of your listeners.
 

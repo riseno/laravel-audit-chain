@@ -31,10 +31,35 @@ use crate::{Anchor, AuditEvent, Error};
 /// lifecycle policy.
 #[derive(Clone)]
 pub struct ElasticSink {
+    /// Whether the application's `AUDIT_ELASTIC_*` give what isn't set in code, for `from_env`.
+    from_env: bool,
     hosts: Vec<String>,
     api_key: Option<String>,
-    stream: String,
-    retention_days: u32,
+    stream: Option<String>,
+    retention_days: Option<u32>,
+}
+
+/// The `AUDIT_ELASTIC_*` settings, read from the application's environment as it's configured,
+/// where a test's `with_env` reaches them too.
+pub(crate) struct ElasticEnv(ElasticSink);
+
+impl ElasticEnv {
+    pub(crate) fn read(env: &Env) -> Self {
+        Self(ElasticSink {
+            from_env: false,
+            hosts: env
+                .get::<String>("AUDIT_ELASTIC_HOSTS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            api_key: env.get("AUDIT_ELASTIC_API_KEY"),
+            stream: env.get("AUDIT_ELASTIC_STREAM"),
+            retention_days: env.get("AUDIT_ELASTIC_RETENTION_DAYS"),
+        })
+    }
 }
 
 /// Its API key stays out of logs.
@@ -42,6 +67,7 @@ impl std::fmt::Debug for ElasticSink {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ElasticSink")
+            .field("from_env", &self.from_env)
             .field("hosts", &self.hosts)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("stream", &self.stream)
@@ -61,39 +87,37 @@ impl ElasticSink {
     pub fn new(host: impl Into<String>) -> Self {
         Self {
             hosts: vec![host.into()],
-            api_key: None,
-            stream: "audit-chain".to_owned(),
-            retention_days: 0,
+            ..Self::unset()
         }
     }
 
-    /// A sink as the environment says: `AUDIT_ELASTIC_HOSTS`, one or more URLs separated by
-    /// commas, tried in turn when one can't be reached; `AUDIT_ELASTIC_API_KEY`, the API key's
-    /// encoded form; `AUDIT_ELASTIC_STREAM`, `audit-chain` by default; and
-    /// `AUDIT_ELASTIC_RETENTION_DAYS`, as [`retention_days`](Self::retention_days) takes it, none by
-    /// default. Without a host, every call fails, so a missing setting can't pass for a sink that
-    /// holds the chain.
+    /// A sink as the application's environment says, `.env` and a test's `with_env` included:
+    /// `AUDIT_ELASTIC_HOSTS`, one or more URLs separated by commas, tried in turn when one can't
+    /// be reached; `AUDIT_ELASTIC_API_KEY`, the API key's encoded form; `AUDIT_ELASTIC_STREAM`,
+    /// `audit-chain` by default; and `AUDIT_ELASTIC_RETENTION_DAYS`, as
+    /// [`retention_days`](Self::retention_days) takes it, none by default. They're read as
+    /// [`AuditChainServiceProvider`](crate::AuditChainServiceProvider) configures the application,
+    /// and what the setters set goes over them. Without a host, every call fails, so a missing
+    /// setting can't pass for a sink that holds the chain.
     ///
     /// ```
     /// let sink = laravel_audit_chain::sinks::ElasticSink::from_env();
     /// ```
     #[must_use]
     pub fn from_env() -> Self {
-        let env = Env::from_process();
         Self {
-            hosts: env
-                .get::<String>("AUDIT_ELASTIC_HOSTS")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|host| !host.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            api_key: env.get("AUDIT_ELASTIC_API_KEY"),
-            stream: env
-                .get("AUDIT_ELASTIC_STREAM")
-                .unwrap_or_else(|| "audit-chain".to_owned()),
-            retention_days: env.get("AUDIT_ELASTIC_RETENTION_DAYS").unwrap_or_default(),
+            from_env: true,
+            ..Self::unset()
+        }
+    }
+
+    const fn unset() -> Self {
+        Self {
+            from_env: false,
+            hosts: Vec::new(),
+            api_key: None,
+            stream: None,
+            retention_days: None,
         }
     }
 
@@ -114,7 +138,7 @@ impl ElasticSink {
     /// The data stream, which its index template and lifecycle policy are named after too.
     #[must_use]
     pub fn stream(mut self, stream: impl Into<String>) -> Self {
-        self.stream = stream.into();
+        self.stream = Some(stream.into());
         self
     }
 
@@ -129,8 +153,30 @@ impl ElasticSink {
     /// ```
     #[must_use]
     pub fn retention_days(mut self, days: u32) -> Self {
-        self.retention_days = days;
+        self.retention_days = Some(days);
         self
+    }
+
+    /// It as it's set: in code, over the application's `AUDIT_ELASTIC_*` for `from_env`.
+    fn resolved(&self) -> Self {
+        if !self.from_env {
+            return self.clone();
+        }
+        let env = laravel::config()
+            .get::<ElasticEnv>()
+            .map_or_else(Self::unset, |env| env.0.clone());
+        Self {
+            from_env: false,
+            hosts: env.hosts.into_iter().chain(self.hosts.clone()).collect(),
+            api_key: self.api_key.clone().or(env.api_key),
+            stream: self.stream.clone().or(env.stream),
+            retention_days: self.retention_days.or(env.retention_days),
+        }
+    }
+
+    /// The data stream's name.
+    fn data_stream(&self) -> &str {
+        self.stream.as_deref().unwrap_or("audit-chain")
     }
 
     /// Sends a request to `path` on the first host that answers.
@@ -203,7 +249,7 @@ impl ElasticSink {
             "_source": ["hash"],
             "query": Self::events_of(organization_id, ids),
         });
-        let path = format!("/{}/_search", self.stream);
+        let path = format!("/{}/_search", self.data_stream());
         let response = self
             .send(Method::POST, &path, |request| request.json(&query))
             .await?;
@@ -224,6 +270,7 @@ impl Sink for ElasticSink {
     }
 
     async fn ship(&self, events: &[AuditEvent]) -> laravel::Result<Vec<Delivery>> {
+        let sink = self.resolved();
         let mut bulk = Vec::new();
         for event in events {
             let mut document = serde_json::to_value(event)?;
@@ -235,13 +282,13 @@ impl Sink for ElasticSink {
             bulk.push(b'\n');
         }
         // Visible to `_count` once it returns, so a reconcile right after agrees...
-        let path = format!("/{}/_bulk?refresh=wait_for", self.stream);
-        let response = self
+        let path = format!("/{}/_bulk?refresh=wait_for", sink.data_stream());
+        let response = sink
             .send(Method::POST, &path, |request| {
                 request.body(bulk.clone(), "application/x-ndjson")
             })
             .await?;
-        let body: Value = self.successful(response)?.json()?;
+        let body: Value = sink.successful(response)?.json()?;
         let items = body["items"]
             .as_array()
             .map(Vec::as_slice)
@@ -254,7 +301,7 @@ impl Sink for ElasticSink {
             .map(|(_, event)| event.id)
             .collect();
         let organization_id = events.first().map_or(0, |event| event.organization_id);
-        let held = self.held(organization_id, &replayed).await?;
+        let held = sink.held(organization_id, &replayed).await?;
         let same = |event: Option<&AuditEvent>| {
             event.is_some_and(|event| {
                 held.get(&event.id.to_string())
@@ -291,62 +338,68 @@ impl Sink for ElasticSink {
     }
 
     async fn count(&self, organization_id: i64) -> laravel::Result<u64> {
+        let sink = self.resolved();
         let query = json!({ "query": Self::events_of(organization_id, &[]) });
-        let path = format!("/{}/_count", self.stream);
-        let response = self
+        let path = format!("/{}/_count", sink.data_stream());
+        let response = sink
             .send(Method::POST, &path, |request| request.json(&query))
             .await?;
         // A stream that doesn't exist yet holds nothing...
         if response.status() == 404 {
             return Ok(0);
         }
-        let body: Value = self.successful(response)?.json()?;
+        let body: Value = sink.successful(response)?.json()?;
         body["count"]
             .as_u64()
-            .ok_or_else(|| self.failed(format!("`_count` answered {body}")))
+            .ok_or_else(|| sink.failed(format!("`_count` answered {body}")))
     }
 
     async fn hash_of(&self, organization_id: i64, event: Uuid) -> laravel::Result<Option<String>> {
+        let sink = self.resolved();
         // A search, as a data stream has no `GET _doc`, across every backing index...
         let query = json!({
             "size": 1,
             "_source": ["hash"],
             "query": Self::events_of(organization_id, &[event]),
         });
-        let path = format!("/{}/_search", self.stream);
-        let response = self
+        let path = format!("/{}/_search", sink.data_stream());
+        let response = sink
             .send(Method::POST, &path, |request| request.json(&query))
             .await?;
         if response.status() == 404 {
             return Ok(None);
         }
-        let body: Value = self.successful(response)?.json()?;
+        let body: Value = sink.successful(response)?.json()?;
         Ok(body["hits"]["hits"][0]["_source"]["hash"]
             .as_str()
             .map(str::to_owned))
     }
 
     async fn anchor(&self, anchor: &Anchor) -> laravel::Result<()> {
+        let sink = self.resolved();
         let mut document = serde_json::to_value(anchor)?;
         document["@timestamp"] = json!(anchor.anchored_at);
         document["doc_type"] = json!("anchor");
         let path = format!(
             "/{}/_create/anchor-{}-{}?refresh=wait_for",
-            self.stream, anchor.organization_id, anchor.seq
+            sink.data_stream(),
+            anchor.organization_id,
+            anchor.seq
         );
-        let response = self
+        let response = sink
             .send(Method::PUT, &path, |request| request.json(&document))
             .await?;
         // A 409 is the anchor of a re-run...
         if response.status() == 409 {
             return Ok(());
         }
-        self.successful(response)?;
+        sink.successful(response)?;
         Ok(())
     }
 
     async fn setup(&self) -> laravel::Result<()> {
-        let stream = &self.stream;
+        let sink = self.resolved();
+        let stream = sink.data_stream();
         // Roll the backing index over monthly, and delete it after the retention, if any...
         let mut policy = json!({
             "policy": {
@@ -355,9 +408,9 @@ impl Sink for ElasticSink {
                 },
             },
         });
-        if self.retention_days > 0 {
+        if let Some(days) = sink.retention_days.filter(|days| *days > 0) {
             policy["policy"]["phases"]["delete"] = json!({
-                "min_age": format!("{}d", self.retention_days),
+                "min_age": format!("{days}d"),
                 "actions": { "delete": {} },
             });
         }
@@ -399,15 +452,15 @@ impl Sink for ElasticSink {
             },
         });
         let path = format!("/_ilm/policy/{stream}");
-        let response = self
+        let response = sink
             .send(Method::PUT, &path, |request| request.json(&policy))
             .await?;
-        self.successful(response)?;
+        sink.successful(response)?;
         let path = format!("/_index_template/{stream}");
-        let response = self
+        let response = sink
             .send(Method::PUT, &path, |request| request.json(&template))
             .await?;
-        self.successful(response)?;
+        sink.successful(response)?;
         Ok(())
     }
 }

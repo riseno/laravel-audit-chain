@@ -46,6 +46,7 @@ pub(crate) struct EventRow {
     pub id: Uuid,
     pub organization_id: i64,
     pub seq: Option<i64>,
+    pub import_order: Option<i64>,
     pub action: String,
     pub actor_type: Option<String>,
     pub actor_id: Option<String>,

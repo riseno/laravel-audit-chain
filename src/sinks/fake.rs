@@ -9,7 +9,8 @@ use crate::sinks::{Delivery, Sink};
 use crate::{Anchor, AuditEvent};
 
 /// A sink that keeps what it's shipped in memory, for tests: add a clone of it to the provider,
-/// and read the other clone. Clones share what it holds.
+/// and read the other clone, such as one the test application's `with_services` puts in its
+/// container for a test's `app.resolve::<FakeSink>()`. Clones share what it holds.
 ///
 /// ```
 /// use laravel_audit_chain::AuditChainServiceProvider;

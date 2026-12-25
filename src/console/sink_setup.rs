@@ -3,7 +3,8 @@
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
-use super::ship::{chosen, describe};
+use super::describe;
+use super::ship::chosen;
 
 /// Prepare each audit sink, such as Elastic's index template and lifecycle policy. Safe to run
 /// again. Exits 1 when a sink couldn't be set up.

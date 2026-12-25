@@ -190,7 +190,8 @@ async fn reconcile_catches_a_chain_rewritten_after_it_was_shipped() {
         .assert_exit_code(1)
         .assert_error_output_contains(
             "fake: OUT OF SYNC: shipped to seq 3, it holds 3 events, and not the chain's hash for seq 3.",
-        );
+        )
+        .assert_error_output_contains("Next: the chain changed after it was shipped");
     dispatched.assert_dispatched_times::<SinkOutOfSync>(1);
     dispatched.assert_dispatched_where::<SinkOutOfSync>(|event| {
         (
@@ -364,7 +365,7 @@ async fn each_chain_has_a_cursor_of_its_own() {
     app.command("audit:reconcile --platform")
         .await
         .assert_successful()
-        .assert_error_output_contains("[application] fake: in sync, 1 events to seq 1.")
+        .assert_error_output_contains("[application] fake: in sync, 1 event to seq 1.")
         .assert_error_output_missing("[Acme");
 }
 

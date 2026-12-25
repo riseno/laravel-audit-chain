@@ -7,7 +7,7 @@ Every public item, by type. Async calls return `laravel::Result<..>`; the packag
 | Item | What it does |
 | --- | --- |
 | `AuditChainServiceProvider::new()` | Registers the `audit_chain_*` migrations, the commands and their [schedule](#commands), the purge listener with the `organization` feature, and the JSON body of an [`Error`](#error) |
-| `.anchor_disk(name)` | The disk anchors are written to, else `AUDIT_ANCHOR_DISK`, else none: ideally a bucket with Object Lock. With one, `audit:anchor` is scheduled and verify checks every anchor |
+| `.anchor_disk(name)` | The disk anchors are written to, under `audit-anchors/` whatever its name, else `AUDIT_ANCHOR_DISK`, else none: ideally a bucket with Object Lock. With one, `audit:anchor` is scheduled and verify checks every anchor |
 | `.sink(sink)` | A [`Sink`](#sinks) the chains are shipped to, as many as you add. With one, `audit:ship` and `audit:reconcile` are scheduled |
 | `migrations()` | The package's migrations, which the provider registers, for laravel-organization's `DatabasePerOrganization::migrations(..)`, so each organization's database has the tables |
 | `TABLES` | `["audit_chain_events", "audit_chain_heads", "audit_chain_cursors", "audit_chain_purges"]` |
@@ -28,8 +28,8 @@ An audit chain, `Copy`: resolved when it's used, in the organization current the
 | `head()` | `Option<Head>`: `None` before the chain's first event |
 | `verify()` | [`Verification`](#verification) |
 | `events()` | [`Events`](#events): the chained events, oldest first |
-| `import(events)` | `u64`, how many [`ImportedEvent`](#importedevent)s it imported, unchained, in one transaction: all of them, or none when one can't be recorded or its ID is taken |
-| `backfill()` | `u64`, how many imported events it chained: after the head, by `(created_at, id)`, 500 a transaction under the head's lock, each batch followed by an `audit.backfilled` event (by the system `backfill`, `{"from", "to"}` the seqs it chained). `HeadMissing` for a chain whose head is gone |
+| `import(events)` | `u64`, how many [`ImportedEvent`](#importedevent)s it imported, unchained, in one transaction: all of them, or none when one can't be recorded (`InvalidEvent`) or its ID is taken (`IdTaken`) |
+| `backfill()` | `u64`, how many imported events it chained: after the head, by their time and then the order they were imported in, 500 a transaction under the head's lock, each batch followed by an `audit.backfilled` event (by the system `backfill`, `{"from", "to"}` the seqs it chained). `HeadMissing` for a chain whose head is gone |
 | `anchor()` | `Option<Anchor>`: the head written to the anchor disk and sent to each sink, `None` for a chain with no events. At an anchored head it writes nothing and returns that anchor. `NoAnchorDisk` without a disk |
 | `export()` | [`Export`](#export) |
 | `ship()` | `Vec<Shipped>`, one per sink: see [Sinks](#sinks). Each sink is shipped to, then the first sink's error is returned, if any |
@@ -48,7 +48,7 @@ An event being recorded: await it to append it. Its setters take `self`.
 | `.from(state)`, `.to(state)` | The subject's state before and after |
 | `.with(json)` | Details, any `serde_json::Value` |
 
-Awaited, it validates (`InvalidEvent`: an action of 1 to 100 characters, types and states up to 100, IDs up to 255, no NUL, no integer in details past ±(2^53 − 1)), then in `transaction_with_attempts(5, ..)` locks the head, making a genesis head for a new chain, takes the next seq, hashes, inserts, moves the head and dispatches `AuditRecorded`. Inside the caller's transaction it's a savepoint, and commits or rolls back with it. A genesis head over chained events fails closed with `HeadMissing`.
+Awaited, it validates (`InvalidEvent`, whose `fix` says what to do about the rule broken: an action of 1 to 100 characters, types and states up to 100, IDs up to 255, no NUL, no integer in details past ±(2^53 − 1)), then in `transaction_with_attempts(5, ..)` locks the head, making a genesis head for a new chain, takes the next seq, hashes, inserts, moves the head and dispatches `AuditRecorded`. Inside the caller's transaction it's a savepoint, and commits or rolls back with it. A genesis head over chained events fails closed with `HeadMissing`.
 
 ## `AuditEvent`
 
@@ -57,7 +57,7 @@ An event, `Serialize` and `Deserialize`, read-only. Fields: `id: Uuid`, `organiz
 | Method | Returns |
 | --- | --- |
 | `actor_is(&model)`, `subject_is(&model)` | `bool`: whether that model did it, or it was done to that model |
-| `find_actor_in(query)`, `find_subject_in(query)` | `Option<M>`: the model, read with `query`, a `laravel::db::Builder<M>`, such as `Member::scoped()` for a laravel-organization scoped model or `User::query()`. `None` for the system, another kind of model, or one that's gone or out of the query's reach; only the model whose key is exactly the ID |
+| `find_actor_in(query)`, `find_subject_in(query)` | `Option<M>`: the model, read with `query`, a `laravel::db::Builder<M>`, such as `Member::scoped()` for a laravel-organization scoped model or `User::query()`, which with a database each is read inside `central(..)`. `None` for the system, another kind of model, or one that's gone or out of the query's reach; only the model whose key is exactly the ID |
 
 ## `Head`
 
@@ -73,6 +73,7 @@ A chain's chained events, from [`Chain::events`](#chain). Filters and order take
 | `.on(&model)`, `.subject(type, id)` | Those done to that subject |
 | `.action(action)` | Those of one action |
 | `.between(from, until)` | Those recorded from `from` to `until`, both included |
+| `.between_days(first, last)` | Those recorded from the start of day `first` to the end of day `last`, `laravel::time::civil::Date`s, in UTC |
 | `.after_seq(seq)` | Those after `seq` |
 | `.oldest()`, `.latest()` | By seq, oldest first (the default) or newest first |
 | `.limit(n)` | At most `n`, for `get` |
@@ -92,7 +93,7 @@ What `verify()` found, `Serialize`: `organization_id`, `checked: u64` (the event
 | Variant | Means |
 | --- | --- |
 | `HeadMissing { events }` | The chain has `events` chained events and no head row |
-| `Missing { from, to }` | No event has the seqs `from` to `to`, before the head's |
+| `Missing { from, to }` | No event has the seqs `from` to `to`, up to the head's: rows were deleted, or the tail was cut, with `HeadMismatch` |
 | `BrokenLink { seq, id }` | Its `prev_hash` isn't the hash of the event before it |
 | `Altered { seq, id }` | Its stored hash isn't its fields' |
 | `HeadMismatch { seq, hash }` | The head names a seq and hash the chain doesn't end with |
@@ -105,7 +106,7 @@ The walk reads the head, then every chained event up to the head's seq, from the
 
 ## `Anchor`
 
-A chain's head written out of the database's reach, `Serialize` and `Deserialize`, as the anchor file's JSON: `organization_id`, `seq`, `hash`, `event_id: Uuid`, `anchored_at` (to the second), `path` (on the anchor disk, `audit-anchors/{organization_id}/{seq:020}.json`). Verify reads every file in the chain's directory named as an anchor, the latest being the one with the highest seq; other files there are ignored, and an anchor file that can't be read fails the verify, which `audit:verify` reports as `ChainBroken`.
+A chain's head written out of the database's reach, `Serialize` and `Deserialize`, as the anchor file's JSON: `organization_id`, `seq`, `hash`, `event_id: Uuid`, `anchored_at` (to the second), `path` (on the anchor disk, `audit-anchors/{organization_id}/{seq:020}.json`). Verify reads every file in the chain's directory named as an anchor, the latest being the one with the highest seq; other files there are ignored, and an anchor file that can't be read fails the verify with `UnreadableAnchor`, naming it, which `audit:verify` reports as `ChainBroken`.
 
 ## `Export`
 
@@ -114,11 +115,12 @@ An export of a chain's chained events up to its head when it starts, in seq orde
 | Method | Does |
 | --- | --- |
 | `.between(from, until)` | The events recorded from `from` to `until`, both included, as `Events::between` |
+| `.between_days(first, last)` | The events of days `first` to `last` in UTC, as `Events::between_days` |
 | `.action(action)` | One action's events |
 | `.by(&model)`, `.by_system(name)` | Who exported it, the actor of its `audit.exported` record |
 | `.csv()`, `.json()` | CSV, the default, or JSON Lines |
 | `.store(path)` | [`PendingStore`](#pendingstore): the file on a disk |
-| `.download(name)` | `laravel::http::Download`, streamed as it's sent: the `audit.exported` record is made first. Fails closed under laravel-organization's row-level security, as it's read after the handler returns |
+| `.download(name)` | `laravel::http::Download`, streamed as it's sent: the `audit.exported` record is made first. With row-level security on the package's tables, it's `DownloadUnderRowLevelSecurity` before anything is recorded or sent, as it's read after the handler returns |
 
 - **CSV:** a header row, `id, seq, created_at, action, actor_type, actor_id, subject_type, subject_id, from_state, to_state, details, prev_hash, hash`, details as JSON, RFC 4180 quoting, and a `'` before a cell that starts with `=`, `+`, `-`, `@`, a tab or a CR.
 - **JSON Lines:** an event a line, those keys and `organization_id`, as `AuditEvent` serializes: drop `hash`, canonicalize as RFC 8785, and the SHA-256 is the hash.
@@ -140,7 +142,7 @@ An event of another log, for [`Chain::import`](#chain). `ImportedEvent::new(acti
 | `.id(uuid)` | Its ID, kept from the other log, else a new UUIDv7 |
 | `.at(instant)` | When it happened, kept to the second, else now |
 
-It's validated as a recorded event is. Same-second events are chained in ID order.
+It's validated as a recorded event is. Same-second events are chained in the order they were imported in, across imports too, whatever their IDs.
 
 ## Sinks
 
@@ -180,7 +182,7 @@ Ships to an Elastic data stream over the framework's HTTP client. `Clone`, and i
 | Item | Does |
 | --- | --- |
 | `ElasticSink::new(host)` | A sink to `host`, such as `https://audit.es.example.com:9243`, into the `audit-chain` stream |
-| `ElasticSink::from_env()` | `AUDIT_ELASTIC_HOSTS` (comma-separated), `AUDIT_ELASTIC_API_KEY`, `AUDIT_ELASTIC_STREAM` (default `audit-chain`) and `AUDIT_ELASTIC_RETENTION_DAYS` (default `0`, kept for good), read when it's built. Without a host, every call is an `Error::Sink` |
+| `ElasticSink::from_env()` | `AUDIT_ELASTIC_HOSTS` (comma-separated), `AUDIT_ELASTIC_API_KEY`, `AUDIT_ELASTIC_STREAM` (default `audit-chain`) and `AUDIT_ELASTIC_RETENTION_DAYS` (default `0`, kept for good), from the application's environment, `.env` and a test's `with_env` included, as the provider configures it; the setters after it go over them. Without a host, every call is an `Error::Sink` |
 | `.host(host)` | Another host, tried when the ones before can't be reached; any other error isn't retried |
 | `.api_key(key)` | The encoded API key, sent as `Authorization: ApiKey ..` |
 | `.stream(name)` | The data stream, which the index template and lifecycle policy are named after too |
@@ -199,7 +201,7 @@ A non-`2xx` answer is an `Error::Sink` with the status in its reason.
 
 ### `FakeSink`
 
-`sinks::fake()`: a sink named `fake` that keeps what it's shipped in memory, for tests. Clones share what it holds.
+`sinks::fake()`: a sink named `fake` that keeps what it's shipped in memory, for tests. Clones share what it holds, so a test reads the provider's through a clone in the container: `.with_services(move |app| { app.instance(sink); })` in `src/testing.rs`, and `app.resolve::<FakeSink>().await` in the test.
 
 | Method | Does |
 | --- | --- |
@@ -226,15 +228,15 @@ A non-`2xx` answer is an `Error::Sink` with the status in its reason.
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
-| `audit:verify` | Daily at 04:30, one server | Verifies each chain: `[chain] intact: N events verified, anchored at seq S.` or `BROKEN` and each problem, or `couldn't be verified`, and `ChainBroken` for the last two |
-| `audit:backfill` | | Chains each chain's imported events |
+| `audit:verify` | Daily at 04:30, one server | Verifies each chain: `[chain] intact: N events verified, anchored at seq S.` or `BROKEN`, each problem and what to do next, or `couldn't be verified` and the error's hint, and `ChainBroken` for the last two |
+| `audit:backfill` | | Chains each chain's imported events: `[chain] N imported events chained.` |
 | `audit:anchor` | Daily at 04:45, one server, with an anchor disk | Anchors each chain. Without a disk it warns and exits 0 |
-| `audit:export --from=YYYY-MM-DD --to=YYYY-MM-DD [--action=] [--format=csv\|json] [--disk=local] [--path=]` | | One chain's events, the days in the application's time zone, both included, to `exports/audit-{chain}-{from}-{to}.{csv,jsonl}` by default, recorded as by `{USER}@cli`. With the `organization` feature, it needs `--organization` or `--platform` |
+| `audit:export --from=YYYY-MM-DD --to=YYYY-MM-DD [--action=] [--format=csv\|json] [--disk=local] [--path=]` | | One chain's events, the days in UTC, both included, to `exports/audit-{chain}-{from}-{to}.{csv,jsonl}` by default, recorded as by `{USER}@cli`. With the `organization` feature, it needs `--organization` or `--platform` |
 | `audit:ship [--sink=]` | Hourly, one server, with a sink | Ships each chain to each sink, or the one named; a refusal exits 1 |
-| `audit:reconcile [--sink=]` | Daily at 03:30, one server, with a sink | Reconciles each chain with each sink, and `SinkOutOfSync`, for a stall too |
+| `audit:reconcile [--sink=]` | Daily at 03:30, one server, with a sink | Reconciles each chain with each sink: `in sync, N events to seq S.`, or `OUT OF SYNC` and what to do next, and `SinkOutOfSync`, for a stall too |
 | `audit:sink-setup [--sink=]` | | Each sink's `setup` |
 
-Without a sink, the three sink commands warn and exit 0; an unknown `--sink` exits 1.
+Without a sink, the three sink commands warn and exit 0; an unknown `--sink` exits 1. A package error a command prints comes with its hint.
 
 ## `Error`
 
@@ -243,7 +245,10 @@ Without a sink, the three sink commands warn and exit 0; an unknown `--sink` exi
 | Variant | Status | `code()` | Message | When |
 | --- | --- | --- | --- | --- |
 | `HeadMissing { organization_id }` | 500 | `audit.head_missing` | The audit chain's head is missing | An append or a backfill on a chain with events and no head |
-| `InvalidEvent { reason }` | 422 | `audit.invalid_event` | The audit event can't be recorded: {reason} | An event or an import that can't be recorded as it is |
+| `InvalidEvent { reason, fix }` | 422 | `audit.invalid_event` | The audit event can't be recorded: {reason} | An event or an import that can't be recorded as it is; `fix`, in the hint, says what to do about it |
+| `IdTaken { id }` | 409 | `audit.id_taken` | The audit event ID {id} is taken | An import with an ID another event has, or one ID twice: nothing of it is recorded |
+| `UnreadableAnchor { path, reason }` | 500 | `audit.unreadable_anchor` | The audit anchor `{path}` can't be read | Verify or anchor reads an anchor file that isn't one; the hint says how to restore it |
+| `DownloadUnderRowLevelSecurity` | 500 | `audit.download_under_row_level_security` | An audit export can't be downloaded under row-level security | `download()` with PostgreSQL's row-level security on `audit_chain_events`, before anything is recorded or sent |
 | `NoAnchorDisk` | 500 | `audit.no_anchor_disk` | No disk is set for audit anchors | `chain.anchor()` with no anchor disk |
 | `UnknownSink { name }` | 500 | `audit.unknown_sink` | No audit sink is named `{name}` | `--sink` names no sink |
 | `Sink { sink, reason }` | 502 | `audit.sink` | The audit sink `{sink}` failed | A sink's call failed; `reason` says how, for logs and commands |
@@ -254,7 +259,7 @@ With the `organization` feature, the current chain outside an organization is la
 
 | Table | Rows |
 | --- | --- |
-| `audit_chain_events` | An event: `id` uuid, `organization_id` (default `0`), `seq` (null until chained), `action`, `actor_type`/`actor_id`, `subject_type`/`subject_id`, `from_state`/`to_state`, `details` json, `prev_hash`, `hash`, `created_at`. Unique `(organization_id, seq)`; indexes on `(organization_id, created_at)`, `(subject_type, subject_id)` and `(actor_type, actor_id)` |
+| `audit_chain_events` | An event: `id` uuid, `organization_id` (default `0`), `seq` (null until chained), `import_order` (an imported row's place in the order imports gave it, for the backfill; null once chained), `action`, `actor_type`/`actor_id`, `subject_type`/`subject_id`, `from_state`/`to_state`, `details` json, `prev_hash`, `hash`, `created_at`. Unique `(organization_id, seq)`; indexes on `(organization_id, created_at)`, `(subject_type, subject_id)` and `(actor_type, actor_id)` |
 | `audit_chain_heads` | A chain's head: `organization_id` key, `seq`, `hash`, `last_event_id`, `updated_at` |
 | `audit_chain_cursors` | A sink's cursor for a chain: `sink`, `organization_id`, `seq`, `updated_at`. Unique `(sink, organization_id)` |
 | `audit_chain_purges` | A chain being purged, for the transaction that deletes it |

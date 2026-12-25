@@ -142,9 +142,12 @@ impl IntoFuture for PendingEvent {
 
 impl Draft {
     pub(crate) fn validate(&self) -> laravel::Result<()> {
-        let refuse = |reason: String| Err(Error::InvalidEvent { reason }.into());
+        let refuse = |reason: String, fix: String| Err(Error::InvalidEvent { reason, fix }.into());
         if self.action.is_empty() {
-            return refuse("its action is empty".to_owned());
+            return refuse(
+                "its action is empty".to_owned(),
+                "name what was done, such as `request.approved`".to_owned(),
+            );
         }
         let texts = [
             ("action", Some(&self.action), 100),
@@ -158,23 +161,35 @@ impl Draft {
         for (name, text, most) in texts {
             let Some(text) = text else { continue };
             if text.chars().count() > most {
-                return refuse(format!("its {name} is longer than {most} characters"));
+                return refuse(
+                    format!("its {name} is longer than {most} characters"),
+                    format!("shorten it to {most}, and keep the whole text in its details"),
+                );
             }
             if text.contains('\0') {
-                return refuse(format!("its {name} has a NUL character"));
+                return refuse(format!("its {name} has a NUL character"), NUL.to_owned());
             }
         }
         if let Some(details) = &self.details {
             if let Some(at) = unsafe_integer(details, "details") {
-                return refuse(format!("{at} is an integer past ±(2^53 - 1)"));
+                return refuse(
+                    format!("{at} is an integer past ±(2^53 - 1)"),
+                    "store it as a string, as canonical JSON hashes numbers as doubles, which don't hold it exactly".to_owned(),
+                );
             }
             if has_nul(details) {
-                return refuse("its details have a NUL character".to_owned());
+                return refuse(
+                    "its details have a NUL character".to_owned(),
+                    NUL.to_owned(),
+                );
             }
         }
         Ok(())
     }
 }
+
+/// What to do about a NUL in an event.
+const NUL: &str = "leave it out, as PostgreSQL can't store one";
 
 /// Appends `draft` to chain `organization_id` on the current connection: inside the caller's
 /// transaction, if any, so it commits or rolls back with what it records.
@@ -200,7 +215,7 @@ pub(crate) async fn append(organization_id: i64, draft: &Draft) -> laravel::Resu
         };
         let digest = hash(&event)?;
         event.hash = Some(digest.clone());
-        insert(&event).await?;
+        insert(&event, None).await?;
         move_head(organization_id, seq, digest, event.id).await?;
         AuditRecorded {
             organization_id,
@@ -253,11 +268,13 @@ pub(crate) async fn lock_head(organization_id: i64) -> laravel::Result<HeadRow> 
     Ok(head)
 }
 
-pub(crate) async fn insert(event: &AuditEvent) -> laravel::Result<()> {
+/// Inserts `event`, with its place in the order of an import, if it's imported.
+pub(crate) async fn insert(event: &AuditEvent, import_order: Option<i64>) -> laravel::Result<()> {
     create!(EventRow {
         id: event.id,
         organization_id: event.organization_id,
         seq: event.seq,
+        import_order: import_order,
         action: event.action.clone(),
         actor_type: event.actor_type.clone(),
         actor_id: event.actor_id.clone(),

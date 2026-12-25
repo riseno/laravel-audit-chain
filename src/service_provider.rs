@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::Error;
 use crate::sinks::Sink;
+use crate::sinks::elastic::ElasticEnv;
 
 laravel::db::migrations!(fn package_migrations = "database/migrations");
 
@@ -74,11 +75,12 @@ impl AuditChainServiceProvider {
         Self::default()
     }
 
-    /// The disk anchors are written to: ideally a bucket with Object Lock, which the application
-    /// may write to and not delete from. `AUDIT_ANCHOR_DISK` names one when this isn't called.
+    /// The disk anchors are written to, under `audit-anchors/` whatever the disk's name: ideally a
+    /// bucket with Object Lock, which the application may write to and not delete from.
+    /// `AUDIT_ANCHOR_DISK` names one when this isn't called.
     ///
     /// ```
-    /// let provider = laravel_audit_chain::AuditChainServiceProvider::new().anchor_disk("audit-anchors");
+    /// let provider = laravel_audit_chain::AuditChainServiceProvider::new().anchor_disk("anchors");
     /// ```
     #[must_use]
     pub fn anchor_disk(mut self, disk: impl Into<String>) -> Self {
@@ -109,6 +111,7 @@ impl ServiceProvider for AuditChainServiceProvider {
                 .clone()
                 .or_else(|| env.get("AUDIT_ANCHOR_DISK")),
         ));
+        config.set(ElasticEnv::read(env));
     }
 
     fn register(&self, app: &mut Registrar) {

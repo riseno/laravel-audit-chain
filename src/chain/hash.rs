@@ -34,6 +34,7 @@ pub(crate) fn hash(event: &AuditEvent) -> laravel::Result<String> {
     let canonical =
         serde_json_canonicalizer::to_vec(&document).map_err(|error| Error::InvalidEvent {
             reason: format!("its fields aren't canonical JSON ({error})"),
+            fix: "keep its details to plain JSON values".to_owned(),
         })?;
     Ok(Sha256::digest(canonical)
         .iter()

@@ -49,7 +49,7 @@ async fn anchor(organization_id: i64) -> laravel::Result<Option<Anchor>> {
     };
     let path = path(organization_id, head.seq);
     if disk.exists(&path).await? {
-        return Ok(Some(disk.json(&path).await?));
+        return Ok(Some(read(&disk, &path).await?));
     }
     let anchor = Anchor {
         organization_id,
@@ -76,7 +76,7 @@ async fn anchor(organization_id: i64) -> laravel::Result<Option<Anchor>> {
 
 /// Chain `organization_id`'s anchors, oldest first, each with the seq its file's name says: none
 /// without an anchor disk. A file that isn't named as an anchor is left out, and one that is and
-/// can't be read is an error.
+/// can't be read is [`Error::UnreadableAnchor`].
 pub(crate) async fn anchors(organization_id: i64) -> laravel::Result<Vec<(i64, Anchor)>> {
     let Some(disk) = disk(settings().await?.anchor_disk.as_deref())? else {
         return Ok(Vec::new());
@@ -93,9 +93,20 @@ pub(crate) async fn anchors(organization_id: i64) -> laravel::Result<Vec<(i64, A
     // mark out of the database's reach if chains anchor far more often.
     let mut anchors = Vec::with_capacity(files.len());
     for (seq, file) in files {
-        anchors.push((seq, disk.json(&file).await?));
+        anchors.push((seq, read(&disk, &file).await?));
     }
     Ok(anchors)
+}
+
+/// The anchor file at `path`, or an error that names it.
+async fn read(disk: &Disk, path: &str) -> laravel::Result<Anchor> {
+    disk.json(path).await.map_err(|error| {
+        Error::UnreadableAnchor {
+            path: path.to_owned(),
+            reason: error.to_string(),
+        }
+        .into()
+    })
 }
 
 fn disk(name: Option<&str>) -> laravel::Result<Option<Disk>> {

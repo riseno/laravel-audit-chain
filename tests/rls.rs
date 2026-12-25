@@ -138,9 +138,9 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
         .command("audit:verify")
         .await
         .assert_successful()
-        .assert_error_output_contains("[application] intact: 1 events verified.")
+        .assert_error_output_contains("[application] intact: 1 event verified.")
         .assert_error_output_contains("[Acme (`acme`)] intact: 4 events verified.")
-        .assert_error_output_contains("[Globex (`globex`)] intact: 1 events verified.");
+        .assert_error_output_contains("[Globex (`globex`)] intact: 1 event verified.");
     // ..and by the commands, each chain's in its organization.
     cluster
         .app()
@@ -168,6 +168,40 @@ async fn row_level_security_keeps_each_organization_to_its_own_chain() {
             assert_eq!(purged.action, "audit.chain_purged");
             assert!(purged.subject_is(&acme));
             assert!(Chain::platform().verify().await?.is_intact());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A download is read once the handler has returned, past the request's transaction, which the
+/// policies hold its queries to: it's refused before anything is sent or recorded, rather than
+/// break part way with a record of rows that weren't sent.
+#[tokio::test]
+async fn a_download_under_row_level_security_is_refused_before_it_starts() {
+    let postgres = driver() == "postgres";
+    let cluster = secured(&sinks::fake()).await;
+    cluster
+        .on(0, async || {
+            record(2).await?;
+            for chain in [Chain::current(), Chain::platform()] {
+                let download = chain.export().download("audit.csv").await;
+                if postgres {
+                    let refused = download.expect_err("refused under row-level security");
+                    assert_eq!(
+                        Error::from_laravel(&refused),
+                        Some(&Error::DownloadUnderRowLevelSecurity)
+                    );
+                } else {
+                    let _download = download?;
+                }
+            }
+            let exported = Chain::current()
+                .events()
+                .action("audit.exported")
+                .get()
+                .await?;
+            assert_eq!(exported.len(), usize::from(!postgres));
             Ok(())
         })
         .await

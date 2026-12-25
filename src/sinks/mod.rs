@@ -2,7 +2,7 @@
 //! out of the database's reach. Each sink has a cursor per chain, and reconcile checks it holds
 //! what it was sent.
 
-mod elastic;
+pub(crate) mod elastic;
 mod fake;
 pub(crate) mod ship;
 

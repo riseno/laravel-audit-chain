@@ -3,10 +3,11 @@
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
-use super::Chains;
-use super::ship::{chosen, describe};
+use super::ship::chosen;
+use super::{Chains, count, describe};
 use crate::Chain;
 use crate::events::SinkOutOfSync;
+use crate::sinks::Reconciliation;
 use crate::sinks::ship::reconcile_each;
 
 /// Reconcile each audit chain with each sink: as many events as its cursor says, the chain's hash
@@ -67,15 +68,19 @@ impl Reconcile {
                 Ok(reconciled) => reconciled,
                 Err(error) => {
                     failed = true;
-                    console.error(format!("[{chain}] couldn't be reconciled: {error}"));
+                    console.error(format!(
+                        "[{chain}] couldn't be reconciled: {}",
+                        describe(&error)
+                    ));
                     continue;
                 }
             };
             for (sink, result, alerted) in reconciled {
                 match result {
                     Ok(found) if found.is_in_sync() => console.info(format!(
-                        "[{chain}] {sink}: in sync, {} events to seq {}.",
-                        found.held, found.shipped
+                        "[{chain}] {sink}: in sync, {} to seq {}.",
+                        count(found.held, "event"),
+                        found.shipped
                     )),
                     Ok(found) => {
                         failed = true;
@@ -89,9 +94,11 @@ impl Reconcile {
                             None => String::new(),
                         };
                         console.error(format!(
-                            "[{chain}] {sink}: OUT OF SYNC: shipped to seq {}, it holds {} events{hash}{stalled}.",
-                            found.shipped, found.held
+                            "[{chain}] {sink}: OUT OF SYNC: shipped to seq {}, it holds {}{hash}{stalled}.",
+                            found.shipped,
+                            count(found.held, "event")
                         ));
+                        console.error(format!("  Next: {}.", next_step(&found)));
                         if let Err(error) = alerted {
                             console.error(format!("  SinkOutOfSync's listeners failed: {error}"));
                         }
@@ -107,6 +114,19 @@ impl Reconcile {
             }
         }
         Ok(u8::from(failed))
+    }
+}
+
+/// What to do about a sink out of sync, for the first thing wrong with it.
+fn next_step(found: &Reconciliation) -> &'static str {
+    if !found.last_matches {
+        "the chain changed after it was shipped, or the sink's copy did: run audit:verify, and compare the two"
+    } else if found.stalled_since.is_some() {
+        "it has taken nothing for a day: check it takes writes, then run audit:ship and read what it refuses"
+    } else if found.held > u64::try_from(found.shipped).unwrap_or(0) {
+        "it holds events past its cursor, as after a refusal or while a ship runs: run audit:ship, and read what it refuses"
+    } else {
+        "it lost events it was shipped, as when an index is deleted: compare its copy with an export of the chain"
     }
 }
 

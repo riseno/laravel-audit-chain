@@ -5,10 +5,10 @@ use std::sync::Arc;
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
-use super::Chains;
+use super::{Chains, describe};
+use crate::Chain;
 use crate::sinks::Sink;
 use crate::sinks::ship::{ship_each, sinks};
-use crate::{Chain, Error};
 
 /// Ship each audit chain to each sink, from where the sink's cursor is. Exits 1 when a sink
 /// refused an event or failed, or a chain couldn't be read.
@@ -42,7 +42,10 @@ impl Ship {
                 Ok(shipped) => shipped,
                 Err(error) => {
                     failed = true;
-                    console.error(format!("[{chain}] couldn't be shipped: {error}"));
+                    console.error(format!(
+                        "[{chain}] couldn't be shipped: {}",
+                        describe(&error)
+                    ));
                     continue;
                 }
             };
@@ -98,16 +101,6 @@ pub(super) async fn chosen(
             console.error(describe(&error));
             Err(1)
         }
-    }
-}
-
-/// An error for a command's output: a sink's with its reason, which its message keeps from
-/// clients, and the package's others with their hint.
-pub(super) fn describe(error: &laravel::Error) -> String {
-    match Error::from_laravel(error) {
-        Some(sink @ Error::Sink { reason, .. }) => format!("{sink}: {reason}"),
-        Some(other) => other.hint(),
-        None => error.to_string(),
     }
 }
 

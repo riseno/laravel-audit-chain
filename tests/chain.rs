@@ -157,15 +157,21 @@ async fn an_event_that_cant_be_hashed_exactly_is_refused_with_nothing_recorded()
                 audit("document.signed").with(json!({ "id": 9_007_199_254_740_992_u64 })),
                 audit("document.signed").with(json!({ "note": "a\u{0}b" })),
             ];
-            for pending in refused {
+            // Each with what to do about it...
+            let fixes = [
+                "name what was done",
+                "shorten it to 100",
+                "shorten it to 255",
+                "leave it out",
+                "store it as a string",
+                "leave it out",
+            ];
+            for (pending, fix) in refused.into_iter().zip(fixes) {
                 let error = pending.await.unwrap_err();
-                assert!(
-                    matches!(
-                        Error::from_laravel(&error),
-                        Some(Error::InvalidEvent { .. })
-                    ),
-                    "{error}"
-                );
+                let Some(refusal @ Error::InvalidEvent { .. }) = Error::from_laravel(&error) else {
+                    panic!("{error}");
+                };
+                assert!(refusal.hint().contains(fix), "{}", refusal.hint());
             }
             assert_eq!(Chain::current().head().await?, None);
             // A 100-character action and a 255-character ID are the most there is room for.
@@ -409,6 +415,7 @@ async fn audit_verify_reports_each_chain_and_fails_on_a_broken_one() {
         .command("audit:verify")
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains("BROKEN: 1 problems")
-        .assert_error_output_contains("seq 2 (");
+        .assert_error_output_contains("BROKEN: 1 problem, 3 events walked.")
+        .assert_error_output_contains("seq 2 (")
+        .assert_error_output_contains("Next: find what changed");
 }

@@ -127,7 +127,10 @@ async fn an_anchor_that_cant_be_read_still_alerts() {
         .command("audit:verify")
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains("couldn't be verified");
+        .assert_error_output_contains(&format!(
+            "couldn't be verified: The anchor audit-anchors/{chain}/00000000000000000009.json on the anchor disk can't be read"
+        ))
+        .assert_error_output_contains("restore its earlier version");
     dispatched.assert_dispatched_where::<ChainBroken>(|event| {
         (event.organization_id, event.problems, &event.first)
             == (chain, 0, &json!({ "problem": "unverified" }))

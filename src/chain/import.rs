@@ -10,7 +10,7 @@ use crate::chain::events::named;
 use crate::chain::hash::{hash, to_the_second};
 use crate::chain::record::{ATTEMPTS, Draft, append, insert, lock_head, move_head};
 use crate::models::event::EventRow;
-use crate::{AuditEvent, Chain};
+use crate::{AuditEvent, Chain, Error};
 
 /// How many imported events a transaction of the backfill chains.
 const BATCH: u64 = 500;
@@ -141,9 +141,10 @@ impl ImportedEvent {
 impl Chain {
     /// Imports another log's events into this chain as they were, with their times and IDs, and
     /// returns how many it imported. They take no lock and have no place in the chain until
-    /// [`backfill`](Self::backfill) chains them, and until then reading leaves them out and
-    /// verify counts them as `unchained`. All of them are imported, in one transaction, or none:
-    /// an invalid event or an ID already there refuses them all.
+    /// [`backfill`](Self::backfill) chains them, in the order given here for events of the same
+    /// second, and until then reading leaves them out and verify counts them as `unchained`. All
+    /// of them are imported, in one transaction, or none: an invalid event or an ID already there
+    /// refuses them all.
     ///
     /// ```no_run
     /// use laravel_audit_chain::{Chain, ImportedEvent};
@@ -160,8 +161,8 @@ impl Chain {
     /// # Errors
     ///
     /// [`Error::InvalidEvent`](crate::Error::InvalidEvent) for an event that can't be recorded,
-    /// laravel-organization's `NoCurrentOrganization` for the current chain outside an
-    /// organization, and the database's.
+    /// [`Error::IdTaken`](crate::Error::IdTaken) for an ID another event has, laravel-organization's
+    /// `NoCurrentOrganization` for the current chain outside an organization, and the database's.
     pub async fn import(
         self,
         events: impl IntoIterator<Item = ImportedEvent> + Send,
@@ -172,8 +173,22 @@ impl Chain {
         }
         self.run(async |organization_id| {
             db::transaction(async |_| {
-                for event in &events {
-                    insert(&event.unchained(organization_id)).await?;
+                // After the imports the backfill hasn't chained yet, in the order given...
+                let after = unchained(organization_id)
+                    .max(EventRow::import_order)
+                    .await?
+                    .flatten()
+                    .unwrap_or(0);
+                for (order, event) in (after + 1..).zip(&events) {
+                    let row = event.unchained(organization_id);
+                    // ..and an ID that's taken is named, as the primary key is all that refuses it.
+                    insert(&row, Some(order)).await.map_err(|error| {
+                        if db::is_unique_violation(&error) {
+                            Error::IdTaken { id: row.id }.into()
+                        } else {
+                            error
+                        }
+                    })?;
                 }
                 Ok(events.len() as u64)
             })
@@ -182,14 +197,14 @@ impl Chain {
         .await
     }
 
-    /// Chains the imported events, oldest first, by their time and then their ID, after the
-    /// chain's head, and returns how many it chained: none when they all are. They take their
-    /// places after every event the chain has, so seq order isn't time order across the two.
-    /// Each batch of 500 is chained under the head's lock, in a transaction, so live appends on
-    /// other servers wait for it and go on after it, and two backfills at once take turns. Each
-    /// batch is followed by an `audit.backfilled` event, by the system `backfill`, with the first
-    /// and last seq it chained as `from` and `to` in its details: imported events read as live
-    /// ones, and the chain says which they are.
+    /// Chains the imported events, oldest first, by their time and then the order they were
+    /// imported in, after the chain's head, and returns how many it chained: none when they all
+    /// are. They take their places after every event the chain has, so seq order isn't time order
+    /// across the two. Each batch of 500 is chained under the head's lock, in a transaction, so
+    /// live appends on other servers wait for it and go on after it, and two backfills at once
+    /// take turns. Each batch is followed by an `audit.backfilled` event, by the system
+    /// `backfill`, with the first and last seq it chained as `from` and `to` in its details:
+    /// imported events read as live ones, and the chain says which they are.
     ///
     /// ```no_run
     /// # async fn example() -> laravel::Result<()> {
@@ -207,20 +222,23 @@ impl Chain {
     }
 }
 
+/// Chain `organization_id`'s imported events that aren't chained yet.
+fn unchained(organization_id: i64) -> db::Builder<EventRow> {
+    EventRow::query()
+        .filter(EventRow::organization_id.eq(organization_id) & EventRow::seq.is_null())
+}
+
 /// Chains chain `organization_id`'s imported events on the current connection.
 async fn backfill(organization_id: i64) -> laravel::Result<u64> {
-    let unchained = || {
-        EventRow::query()
-            .filter(EventRow::organization_id.eq(organization_id) & EventRow::seq.is_null())
-    };
     let mut chained = 0;
     // Imports take no lock, so this only spares a chain with none a head...
-    while unchained().exists().await? {
+    while unchained(organization_id).exists().await? {
         chained += db::transaction_with_attempts(ATTEMPTS, async |_| {
             // ..and a batch is read under the lock, which every event was chained under.
             let mut head = lock_head(organization_id).await?;
-            let rows = unchained()
+            let rows = unchained(organization_id)
                 .order_by(EventRow::created_at)
+                .order_by(EventRow::import_order)
                 .order_by(EventRow::id)
                 .limit(BATCH)
                 .get()
@@ -237,6 +255,7 @@ async fn backfill(organization_id: i64) -> laravel::Result<u64> {
                 let digest = hash(&event)?;
                 update!(EventRow::query().filter(EventRow::id.eq(event.id)) {
                     seq: event.seq,
+                    import_order: None::<i64>,
                     prev_hash: event.prev_hash,
                     hash: Some(digest.clone()),
                 })

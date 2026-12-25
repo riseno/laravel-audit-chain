@@ -4,17 +4,19 @@
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
-use laravel::db;
+use laravel::db::{self, Driver};
 use laravel::http::Download;
 use laravel::model::Model;
 use laravel::storage::{self, Bytes};
 use laravel::stream::{self, BoxStream, StreamExt};
 use laravel::time::Timestamp;
+use laravel::time::civil::Date;
 use serde_json::json;
 
+use crate::chain::events::days;
 use crate::models::event::EventRow;
 use crate::models::head::HeadRow;
-use crate::{AuditEvent, Chain, PendingEvent};
+use crate::{AuditEvent, Chain, Error, PendingEvent};
 
 /// How many events a batch of an export reads.
 const BATCH: u64 = 500;
@@ -100,6 +102,13 @@ impl Export {
         self
     }
 
+    /// The events recorded from the start of day `first` to the end of day `last`, in UTC, as
+    /// [`Events::between_days`](crate::Events::between_days) reads them.
+    pub fn between_days(mut self, first: Date, last: Date) -> Self {
+        self.between = Some(days(first, last));
+        self
+    }
+
     /// The events of one action alone, such as `request.approved`.
     pub fn action(mut self, action: impl Into<String>) -> Self {
         self.action = Some(action.into());
@@ -154,16 +163,24 @@ impl Export {
     /// ```
     ///
     /// The batches are read once the handler has returned, on the chain's connection, so with
-    /// laravel-organization's row-level security, which holds a request's queries to its
-    /// transaction, [`store`](Self::store) the export and send the file instead.
+    /// row-level security on the package's tables, which holds a request's queries to its
+    /// transaction, it's refused before it starts: [`store`](Self::store) the export and send the
+    /// file instead.
     ///
     /// # Errors
     ///
-    /// As [`Chain::head`], and the record's.
+    /// [`Error::DownloadUnderRowLevelSecurity`] under row-level security, as [`Chain::head`], and
+    /// the record's.
     pub async fn download(self, name: impl Into<String>) -> laravel::Result<Download> {
         let (rows, file) = self
             .chain
-            .run(async |organization_id| self.file(organization_id).await)
+            .run(async |organization_id| {
+                // Refused before anything is recorded or sent, rather than break part way...
+                if row_level_security().await? {
+                    return Err(Error::DownloadUnderRowLevelSecurity.into());
+                }
+                self.file(organization_id).await
+            })
             .await?;
         self.recorded(rows).await?;
         Ok(Download::try_stream(name, file))
@@ -225,6 +242,20 @@ impl Export {
             }))
             .await
     }
+}
+
+/// Whether PostgreSQL's row-level security is on for the package's events, as
+/// `enable_row_level_security` turns it on.
+async fn row_level_security() -> laravel::Result<bool> {
+    if db::default_connection()?.driver() != Driver::Postgres {
+        return Ok(false);
+    }
+    let on: Option<bool> = db::query!(
+        "select exists (select 1 from pg_class where oid = to_regclass('audit_chain_events') and relrowsecurity)"
+    )
+    .scalar()
+    .await?;
+    Ok(on == Some(true))
 }
 
 impl Format {

@@ -9,6 +9,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.big_integer("organization_id").default(0);
             // Its place in the chain, from 1; null for an imported row until it's chained.
             table.big_integer("seq").nullable();
+            // An imported row's place in the order it was imported in, for the backfill, as
+            // neither its time to the second nor its ID keeps it; null once it's chained.
+            table.big_integer("import_order").nullable();
             table.string("action").length(100);
             table.string("actor_type").length(100).nullable();
             table.string("actor_id").nullable();

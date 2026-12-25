@@ -221,13 +221,62 @@ async fn a_failed_bulk_moves_no_cursor_and_an_unreachable_host_tries_the_next() 
 
 #[tokio::test]
 async fn without_a_host_every_call_fails() {
-    let error = ElasticSink::from_env().count(0).await.unwrap_err();
+    let cluster = cluster(1).await;
+    let error = cluster
+        .outside(async || Ok(ElasticSink::from_env().count(0).await.unwrap_err()))
+        .await
+        .unwrap();
     assert_eq!(
         Error::from_laravel(&error),
         Some(&Error::Sink {
             sink: "elastic".to_owned(),
             reason: "no host is set: set AUDIT_ELASTIC_HOSTS".to_owned(),
         })
+    );
+}
+
+/// `from_env` reads the application's environment, which a test's `with_env` sets, and what's set
+/// in code goes over it.
+#[tokio::test]
+async fn from_env_reads_the_applications_environment() {
+    let cluster = cluster_with(1, |url| {
+        application_with(
+            url,
+            AuditChainServiceProvider::new().sink(ElasticSink::from_env().stream("acme-audit")),
+        )
+        .with_envs([
+            (
+                "AUDIT_ELASTIC_HOSTS",
+                "https://es-1.test, https://es-2.test",
+            ),
+            ("AUDIT_ELASTIC_API_KEY", KEY),
+            ("AUDIT_ELASTIC_STREAM", "audit-chain"),
+            ("AUDIT_ELASTIC_RETENTION_DAYS", "90"),
+        ])
+    })
+    .await;
+    let http = cluster
+        .outside(async || {
+            Ok(client::fake()
+                .with("es-1.test/*", json!({ "acknowledged": true }))
+                .prevent_stray_requests())
+        })
+        .await
+        .unwrap();
+    cluster
+        .app()
+        .command("audit:sink-setup")
+        .await
+        .assert_successful();
+    let policy = &http.sent()[0];
+    assert_eq!(policy.url(), "https://es-1.test/_ilm/policy/acme-audit");
+    assert_eq!(
+        policy.header("authorization"),
+        Some(&*format!("ApiKey {KEY}"))
+    );
+    assert_eq!(
+        policy.data()["policy"]["phases"]["delete"]["min_age"],
+        "90d"
     );
 }
 

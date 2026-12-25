@@ -3,7 +3,7 @@
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
-use super::Chains;
+use super::{Chains, count, describe};
 
 /// Chain each audit chain's imported events after its head, oldest first. Exits 1 when a chain
 /// couldn't be backfilled.
@@ -24,12 +24,16 @@ impl Backfill {
             .await?
         {
             match result {
-                Ok(chained) => {
-                    console.info(format!("[{chain}] {chained} imported events chained."))
-                }
+                Ok(chained) => console.info(format!(
+                    "[{chain}] {} chained.",
+                    count(chained, "imported event")
+                )),
                 Err(error) => {
                     failed = true;
-                    console.error(format!("[{chain}] couldn't be backfilled: {error}"));
+                    console.error(format!(
+                        "[{chain}] couldn't be backfilled: {}",
+                        describe(&error)
+                    ));
                 }
             }
         }

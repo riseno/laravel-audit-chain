@@ -76,14 +76,14 @@ async fn each_organizations_chain_is_in_its_database_and_the_applications_in_the
         .await
         .assert_successful()
         .assert_error_output_contains("[application] 0 imported events chained.")
-        .assert_error_output_contains("[Acme (`acme`)] 1 imported events chained.")
+        .assert_error_output_contains("[Acme (`acme`)] 1 imported event chained.")
         .assert_error_output_contains("[Globex (`globex`)] 0 imported events chained.");
     app.command("audit:verify")
         .await
         .assert_successful()
-        .assert_error_output_contains("[application] intact: 1 events verified.")
+        .assert_error_output_contains("[application] intact: 1 event verified.")
         .assert_error_output_contains("[Acme (`acme`)] intact: 4 events verified.")
-        .assert_error_output_contains("[Globex (`globex`)] intact: 1 events verified.");
+        .assert_error_output_contains("[Globex (`globex`)] intact: 1 event verified.");
     let acme_head = cluster
         .outside(async || acme.execute(|| Chain::current().head()).await)
         .await

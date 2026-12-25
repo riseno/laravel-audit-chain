@@ -61,7 +61,8 @@ impl Verification {
 pub enum Problem {
     /// The chain has `events` but no head row.
     HeadMissing { events: u64 },
-    /// No event has the places `from` to `to`, before the head's: rows were deleted.
+    /// No event has the places `from` to `to`, up to the head's: rows were deleted, or the tail
+    /// was cut.
     Missing { from: i64, to: i64 },
     /// The event's `prev_hash` isn't the hash of the event before it.
     BrokenLink { seq: i64, id: Uuid },
@@ -88,9 +89,11 @@ impl std::fmt::Display for Problem {
     /// A line for a command's output, such as `seq 7 (..): its hash isn't its fields'`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::HeadMissing { events } => {
-                write!(formatter, "the chain has {events} events and no head row")
-            }
+            Self::HeadMissing { events } => write!(
+                formatter,
+                "the chain has {} and no head row",
+                crate::console::count(*events, "event")
+            ),
             Self::Missing { from, to } if from == to => write!(formatter, "seq {from} is missing"),
             Self::Missing { from, to } => write!(formatter, "seqs {from} to {to} are missing"),
             Self::BrokenLink { seq, id } => write!(

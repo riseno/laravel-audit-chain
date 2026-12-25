@@ -3,7 +3,7 @@
 use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 
-use super::Chains;
+use super::{Chains, describe};
 use crate::Error;
 use crate::service_provider::{anchor_disk, settings};
 
@@ -37,7 +37,10 @@ impl Anchor {
                 Ok(None) => console.info(format!("[{chain}] has no events to anchor yet.")),
                 Err(error) => {
                     failed = true;
-                    console.error(format!("[{chain}] couldn't be anchored: {error}"));
+                    console.error(format!(
+                        "[{chain}] couldn't be anchored: {}",
+                        describe(&error)
+                    ));
                 }
             }
         }

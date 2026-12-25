@@ -6,11 +6,11 @@ use laravel::console::{Console, clap};
 use laravel::container::Registrar;
 use laravel::time::civil::Date;
 
-use super::Chains;
+use super::{Chains, count, describe};
 use crate::Chain;
 
-/// Export one audit chain's events, from one day to another, both included, with their hashes,
-/// as CSV or JSON Lines, to a disk. The export is recorded in the chain as `audit.exported`.
+/// Export one audit chain's events, from one day to another in UTC, both included, with their
+/// hashes, as CSV or JSON Lines, to a disk. The export is recorded in the chain as `audit.exported`.
 #[derive(clap::Parser)]
 #[command(name = "audit:export")]
 pub(crate) struct Export {
@@ -55,14 +55,6 @@ impl Export {
             console.error("Name the chain to export: --organization=<slug or ID>, or --platform.");
             return Ok(1);
         };
-        // The days in the application's time zone...
-        let zone = laravel::now().time_zone().clone();
-        let from = self.from.to_zoned_datetime(zone.clone())?.timestamp();
-        let until = self
-            .to
-            .at(23, 59, 59, 0)
-            .to_zoned_datetime(zone)?
-            .timestamp();
         let extension = match self.format {
             Format::Csv => "csv",
             Format::Json => "jsonl",
@@ -73,7 +65,9 @@ impl Export {
         // ..and who exported it, as the operating system names them.
         let by = format!("{}@cli", std::env::var("USER").as_deref().unwrap_or("cli"));
         // Owning what it needs, as the compiler can't yet prove a `Send` future that borrows...
-        let (action, format, disk, file) = (
+        let (from, to, action, format, disk, file) = (
+            self.from,
+            self.to,
             self.action.clone(),
             self.format,
             self.disk.clone(),
@@ -82,7 +76,7 @@ impl Export {
         let exported = self
             .chains
             .each(move |chain: Chain| {
-                let mut export = chain.export().between(from, until).by_system(&by);
+                let mut export = chain.export().between_days(from, to).by_system(&by);
                 if let Some(action) = &action {
                     export = export.action(action);
                 }
@@ -96,12 +90,16 @@ impl Export {
         for (chain, result) in exported {
             match result {
                 Ok(rows) => console.info(format!(
-                    "[{chain}] {rows} events exported to {}: {path}.",
+                    "[{chain}] {} exported to {}: {path}.",
+                    count(rows, "event"),
                     self.disk
                 )),
                 Err(error) => {
                     failed = true;
-                    console.error(format!("[{chain}] couldn't be exported: {error}"));
+                    console.error(format!(
+                        "[{chain}] couldn't be exported: {}",
+                        describe(&error)
+                    ));
                 }
             }
         }

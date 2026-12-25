@@ -149,12 +149,13 @@ async fn exports_a_range_of_days_and_one_action() {
         cluster.on(0, async || audit(action).await).await.unwrap();
     }
     let (from, until) = (at("2027-01-05T00:00:00Z"), at("2027-01-05T23:59:59Z"));
+    let tuesday = laravel::time::civil::date(2027, 1, 5);
     let (day, voided, read) = cluster
         .on(0, async || {
-            // The same range as reading has it, both ends included...
+            // The same range as reading has it, both ends included, and as the day in UTC...
             let read: Vec<i64> = Chain::current()
                 .events()
-                .between(from, until)
+                .between_days(tuesday, tuesday)
                 .get()
                 .await?
                 .iter()
@@ -168,7 +169,7 @@ async fn exports_a_range_of_days_and_one_action() {
                 .await?;
             let voided = Chain::current()
                 .export()
-                .between(from, until)
+                .between_days(tuesday, tuesday)
                 .action("document.voided")
                 .json()
                 .store("voided.jsonl")
@@ -330,7 +331,7 @@ async fn audit_export_writes_a_chain_to_a_disk() {
     ))
     .await
     .assert_successful()
-    .assert_error_output_contains("1 events exported to local: q1.jsonl.");
+    .assert_error_output_contains("1 event exported to local: q1.jsonl.");
     let exported = &lines(&file(&cluster, &disk, "q1.jsonl").await)[0];
     assert_eq!(exported["actor_type"], "system");
     assert!(

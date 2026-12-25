@@ -11,8 +11,9 @@ mod verify;
 
 use laravel::console::clap;
 use laravel::container::Registrar;
+use laravel::str::Str;
 
-use crate::Chain;
+use crate::{Chain, Error};
 
 /// Register the commands and their schedule.
 pub(crate) fn register(app: &mut Registrar) {
@@ -36,6 +37,25 @@ pub(crate) fn schedule_sinks(app: &mut Registrar) {
         .command("audit:reconcile")
         .daily_at("03:30")
         .on_one_runner();
+}
+
+/// `n` of `noun`, plural but for one, as `1 event` and `3 events`.
+pub(crate) fn count(n: u64, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {}", noun.plural())
+    }
+}
+
+/// An error for a command's output: a sink's with its reason, which its message keeps from
+/// clients, and the package's others with their hint, which says what to do next.
+pub(crate) fn describe(error: &laravel::Error) -> String {
+    match Error::from_laravel(error) {
+        Some(sink @ Error::Sink { reason, .. }) => format!("{sink}: {reason}"),
+        Some(other) => other.hint(),
+        None => error.to_string(),
+    }
 }
 
 /// The chains a command runs on.

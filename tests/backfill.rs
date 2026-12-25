@@ -90,30 +90,39 @@ async fn imported_events_keep_their_times_and_ids_and_are_chained_after_the_head
         .unwrap();
 }
 
+/// New UUIDv7s don't sort within a millisecond, nor do another log's IDs, so neither orders events
+/// of one second: the order they were imported in does, across imports too.
 #[tokio::test]
-async fn events_of_the_same_second_are_chained_in_the_order_of_their_ids() {
+async fn events_of_the_same_second_are_chained_in_the_order_given() {
     let cluster = cluster(1).await;
     cluster
         .on(0, async || {
-            let first: Uuid = "01890a5d-ac96-774b-bcce-b302099a8057".parse()?;
-            let second: Uuid = "01890a5d-ac96-774b-bcce-b302099a8058".parse()?;
+            let at = "2026-06-01T12:00:00Z";
             let chain = Chain::current();
             chain
+                .import((0..50).map(|n| legacy("step", at).with(json!({ "n": n }))))
+                .await?;
+            let later: Uuid = "01890a5d-ac96-774b-bcce-b302099a8058".parse()?;
+            let earlier: Uuid = "01890a5d-ac96-774b-bcce-b302099a8057".parse()?;
+            chain
                 .import([
-                    legacy("b", "2026-06-01T12:00:00Z").id(second),
-                    legacy("a", "2026-06-01T12:00:00Z").id(first),
+                    legacy("step", at).id(later).with(json!({ "n": 50 })),
+                    legacy("step", at).id(earlier).with(json!({ "n": 51 })),
                 ])
                 .await?;
+            chain
+                .import([legacy("step", at).with(json!({ "n": 52 }))])
+                .await?;
             chain.backfill().await?;
-            let ids: Vec<Uuid> = chain
+            let order: Vec<serde_json::Value> = chain
                 .events()
-                .by_system("legacy")
+                .action("step")
                 .get()
                 .await?
-                .iter()
-                .map(|event| event.id)
+                .into_iter()
+                .filter_map(|event| event.details.map(|details| details["n"].clone()))
                 .collect();
-            assert_eq!(ids, [first, second]);
+            assert_eq!(order, (0..53).map(|n| json!(n)).collect::<Vec<_>>());
             Ok(())
         })
         .await
@@ -134,16 +143,49 @@ async fn an_import_with_an_event_that_cant_be_recorded_imports_none() {
                     legacy("role.changed", NOW).with(json!({ "id": u64::MAX })),
                 ],
                 vec![legacy("role.changed", NOW), legacy("", NOW)],
-                // An ID already there...
-                vec![
-                    legacy("role.changed", NOW),
-                    legacy("member.invited", NOW).id(id),
-                ],
             ];
             for events in refused {
                 assert!(chain.import(events).await.is_err());
             }
             assert_eq!(chain.verify().await?.unchained, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A retried import, or one that names an ID twice, is refused as the package's error, which
+/// names the ID, rather than as the database's.
+#[tokio::test]
+async fn an_import_with_a_taken_id_is_refused_naming_it() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let chain = Chain::current();
+            let id = laravel::str::uuid7();
+            chain.import([legacy("member.invited", NOW).id(id)]).await?;
+            chain.backfill().await?;
+            let other = laravel::str::uuid7();
+            let refused = [
+                vec![
+                    legacy("role.changed", NOW),
+                    legacy("member.invited", NOW).id(id),
+                ],
+                vec![
+                    legacy("role.changed", NOW).id(other),
+                    legacy("role.changed", NOW).id(other),
+                ],
+            ];
+            for (events, taken) in refused.into_iter().zip([id, other]) {
+                let error = chain.import(events).await.unwrap_err();
+                assert_eq!(
+                    Error::from_laravel(&error),
+                    Some(&Error::IdTaken { id: taken })
+                );
+                assert_eq!(error.status(), 409);
+            }
+            let report = chain.verify().await?;
+            assert_eq!((report.checked, report.unchained), (2, 0));
             Ok(())
         })
         .await

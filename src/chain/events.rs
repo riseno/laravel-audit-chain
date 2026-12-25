@@ -5,6 +5,8 @@ use laravel::model::Model;
 use laravel::pagination::Paginator;
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
+use laravel::time::civil::{Date, DateTime};
+use laravel::time::tz::TimeZone;
 use serde_json::Value;
 
 use crate::models::event::EventRow;
@@ -100,6 +102,25 @@ impl Events {
     /// Those recorded from `from` to `until`, both included, as Laravel's `whereBetween`.
     pub fn between(mut self, from: Timestamp, until: Timestamp) -> Self {
         self.between = Some((from, until));
+        self
+    }
+
+    /// Those recorded from the start of day `first` to the end of day `last`, in UTC, as the
+    /// application's clock is.
+    ///
+    /// ```no_run
+    /// use laravel::time::civil::date;
+    ///
+    /// # async fn example() -> laravel::Result<()> {
+    /// let january = laravel_audit_chain::Chain::current()
+    ///     .events()
+    ///     .between_days(date(2027, 1, 1), date(2027, 1, 31))
+    ///     .get()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn between_days(mut self, first: Date, last: Date) -> Self {
+        self.between = Some(days(first, last));
         self
     }
 
@@ -284,6 +305,16 @@ impl AuditEvent {
         )
         .await
     }
+}
+
+/// The instants from the start of day `first` to the last second of day `last`, in UTC: events are
+/// recorded to the second.
+pub(crate) fn days(first: Date, last: Date) -> (Timestamp, Timestamp) {
+    let utc = |at: DateTime| at.to_zoned_datetime(TimeZone::UTC).map(|at| at.timestamp());
+    (
+        utc(first.at(0, 0, 0, 0)).unwrap_or(Timestamp::MIN),
+        utc(last.at(23, 59, 59, 0)).unwrap_or(Timestamp::MAX),
+    )
 }
 
 /// A model as an event names it: its morph name and its key as text.
