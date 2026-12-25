@@ -15,4 +15,6 @@ pub struct Anchor {
     pub hash: String,
     pub event_id: Uuid,
     pub anchored_at: Timestamp,
+    /// The anchor file's path on the anchor disk, as `audit-anchors/7/00000000000000000042.json`.
+    pub path: String,
 }

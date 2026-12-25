@@ -258,13 +258,19 @@ pub fn base(url: &str) -> ApplicationBuilder {
 
 /// [`base`], with laravel-organization's provider under the feature, and the audit chain's.
 pub fn application(url: &str) -> ApplicationBuilder {
+    application_with(url, AuditChainServiceProvider::new())
+}
+
+/// An instance as [`application`] makes, with `provider` for the audit chain's, such as one with
+/// an anchor disk or a sink.
+pub fn application_with(url: &str, provider: AuditChainServiceProvider) -> ApplicationBuilder {
     let builder = base(url);
     #[cfg(feature = "organization")]
     let builder = builder.with_providers(|providers| {
         providers.add(laravel_organization::OrganizationServiceProvider::<User>::new());
     });
     builder.with_providers(|providers| {
-        providers.add(AuditChainServiceProvider::new());
+        providers.add(provider);
     })
 }
 
@@ -273,8 +279,8 @@ pub async fn cluster(n: usize) -> Cluster {
     cluster_with(n, application).await
 }
 
-/// `n` instances on a new, migrated database, each made by `make` from the database's URL, their
-/// clocks at [`NOW`].
+/// `n` instances on a new, migrated database, each made by `make` from the database's URL, such as
+/// `|url| application_with(url, provider.clone())`, their clocks at [`NOW`].
 pub async fn cluster_with(n: usize, make: impl Fn(&str) -> ApplicationBuilder) -> Cluster {
     let (url, database) = new_database();
     let apps: Vec<Application> = (0..n).map(|_| make(&url).create()).collect();
@@ -383,4 +389,21 @@ pub async fn record(n: usize) -> laravel::Result<Vec<AuditEvent>> {
         );
     }
     Ok(events)
+}
+
+/// What an auditor recomputes from an event, as an exported JSON line has it: the SHA-256, as hex,
+/// of the event without its `hash`, as RFC 8785 canonical JSON.
+pub fn recompute(event: &serde_json::Value) -> String {
+    use sha2::Digest;
+
+    let mut document = event.clone();
+    document
+        .as_object_mut()
+        .expect("an event is an object")
+        .remove("hash");
+    let canonical = serde_json_canonicalizer::to_vec(&document).expect("canonical JSON");
+    sha2::Sha256::digest(canonical)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

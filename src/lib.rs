@@ -10,8 +10,9 @@ mod service_provider;
 pub mod sinks;
 
 pub use async_trait::async_trait;
-pub use chain::{Chain, PendingEvent, Problem, Verification};
-pub use chain::{Events, ImportedEvent};
+pub use chain::{
+    Chain, Events, Export, ImportedEvent, PendingEvent, PendingStore, Problem, Verification,
+};
 pub use error::Error;
 #[cfg(feature = "organization")]
 pub use integrations::organization::enable_row_level_security;

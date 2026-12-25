@@ -4,10 +4,11 @@
 use laravel::str::Uuid;
 use serde::Serialize;
 
+use crate::chain::anchor;
 use crate::chain::hash::{GENESIS, hash};
 use crate::models::event::EventRow;
 use crate::models::head::HeadRow;
-use crate::{AuditEvent, Head};
+use crate::{Anchor, AuditEvent, Head};
 
 /// How many events a batch of the walk reads.
 const BATCH: u64 = 1_000;
@@ -36,6 +37,9 @@ pub struct Verification {
     pub unchained: u64,
     /// The head the walk ran to, `None` for a chain that has none.
     pub head: Option<Head>,
+    /// The latest anchor, which the chain was checked against: `None` without an anchor disk or
+    /// before the chain's first anchor.
+    pub anchor: Option<Anchor>,
     /// What's wrong, in chain order, the first 100.
     pub problems: Vec<Problem>,
 }
@@ -120,6 +124,7 @@ impl std::fmt::Display for Problem {
 ///
 /// It reads the head first and walks to the head's place, so events appended meanwhile wait for
 /// the next run, and it needs no snapshot: an append commits its event and its head together.
+/// With an anchor disk, the latest anchor's seq must be the head's or before it, with its hash.
 pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification> {
     let in_chain = || EventRow::query().filter(EventRow::organization_id.eq(organization_id));
     let head: Option<Head> = HeadRow::query()
@@ -154,16 +159,41 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
         }
     }
     walk.finish(head.as_ref());
-    // Rows past the head committed with a head past them, which a fresh read of it sees...
-    if let Some(head) = &head {
-        let last = in_chain().max(EventRow::seq).await?.flatten();
-        let now = HeadRow::query()
-            .filter(HeadRow::organization_id.eq(organization_id))
-            .value(HeadRow::seq)
-            .await?
-            .unwrap_or(head.seq);
-        if let Some(last) = last.filter(|last| *last > now) {
-            walk.problem(Problem::PastHead { last, head: now });
+    // Rows past the head committed with a head past them, and an anchor names a head the chain
+    // had, so neither is past a fresh read of the head but by tampering...
+    let anchor = anchor::latest(organization_id).await?;
+    let last = in_chain().max(EventRow::seq).await?.flatten();
+    let now = HeadRow::query()
+        .filter(HeadRow::organization_id.eq(organization_id))
+        .value(HeadRow::seq)
+        .await?
+        .or(head.as_ref().map(|head| head.seq));
+    if let (Some(last), Some(now)) = (last, now)
+        && last > now
+    {
+        walk.problem(Problem::PastHead { last, head: now });
+    }
+    // ..and a rewrite that recomputed every hash and the head still differs from its anchor.
+    if let Some(anchor) = &anchor {
+        let now = now.unwrap_or(0);
+        if anchor.seq > now {
+            walk.problem(Problem::BehindAnchor {
+                head: now,
+                anchored: anchor.seq,
+            });
+        } else {
+            let found = in_chain()
+                .filter(EventRow::seq.eq(anchor.seq))
+                .value(EventRow::hash)
+                .await?
+                .flatten();
+            if found.as_deref() != Some(anchor.hash.as_str()) {
+                walk.problem(Problem::AnchorMismatch {
+                    seq: anchor.seq,
+                    anchored: anchor.hash.clone(),
+                    found,
+                });
+            }
         }
     }
     Ok(Verification {
@@ -171,6 +201,7 @@ pub(crate) async fn verify(organization_id: i64) -> laravel::Result<Verification
         checked: walk.checked,
         unchained,
         head,
+        anchor,
         problems: walk.problems,
     })
 }

@@ -1,4 +1,6 @@
+mod anchor;
 mod events;
+mod export;
 pub(crate) mod hash;
 mod import;
 mod record;
@@ -7,6 +9,7 @@ pub(crate) mod verify;
 use std::future::Future;
 
 pub use events::Events;
+pub use export::{Export, PendingStore};
 pub use import::ImportedEvent;
 pub use record::PendingEvent;
 pub use verify::{Problem, Verification};
