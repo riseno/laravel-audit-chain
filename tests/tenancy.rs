@@ -92,6 +92,15 @@ async fn each_organizations_chain_is_in_its_database_and_the_applications_in_the
         acme_head.map(|head| (head.organization_id, head.seq)),
         Some((acme.id, 3))
     );
+    // Their databases go with them, rather than outlive the test...
+    cluster
+        .outside(async || {
+            let _disk = storage::fake("local")?;
+            acme.purge().await?;
+            globex.purge().await
+        })
+        .await
+        .unwrap();
 }
 
 /// With a database each, a purge drops the organization's chain with its database, and leaves
