@@ -1,6 +1,9 @@
 //! The commands, and the options they share: `--organization` for one organization's chain,
 //! `--platform` for the application's alone, neither for every chain.
 
+mod reconcile;
+mod ship;
+mod sink_setup;
 mod verify;
 
 use laravel::console::clap;
@@ -11,6 +14,22 @@ use crate::Chain;
 /// Register the commands and their schedule.
 pub(crate) fn register(app: &mut Registrar) {
     verify::register(app);
+    ship::register(app);
+    reconcile::register(app);
+    sink_setup::register(app);
+}
+
+/// Schedule the sinks' commands, for a provider with a sink: `audit:ship` hourly, and
+/// `audit:reconcile` daily at 03:30, apart from shipping.
+pub(crate) fn schedule_sinks(app: &mut Registrar) {
+    app.schedule()
+        .command("audit:ship")
+        .hourly()
+        .on_one_runner();
+    app.schedule()
+        .command("audit:reconcile")
+        .daily_at("03:30")
+        .on_one_runner();
 }
 
 /// The chains a command runs on.
