@@ -62,11 +62,11 @@ Every type, method, event, error, table and command is in the [reference](docs/a
 
 ```toml
 [dependencies]
-laravel-audit-chain = "0.1"
-# laravel-audit-chain = { version = "0.1", features = ["organization"] }   # laravel-organization 0.5
+laravel-audit-chain = "0.2"
+# laravel-audit-chain = { version = "0.2", features = ["organization"] }   # laravel-organization 0.5
 ```
 
-laravel-audit-chain 0.1 is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5, on SQLite, PostgreSQL or MySQL. It needs Rust 1.99 or newer.
+laravel-audit-chain 0.2 is for laravel-rust 0.5.0 and, with the feature, laravel-organization 0.5, on SQLite, PostgreSQL or MySQL. It needs Rust 1.99 or newer.
 
 ```rust,no_run
 # use laravel::Application;

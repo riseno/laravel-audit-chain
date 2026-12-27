@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
-A patch release: named people as actors.
+Released on 2026-12-27, for the same `laravel-rust` and `laravel-organization` versions as 0.1.0.
+
+**Upgrading:** run `laravel migrate`, for each organization's database too, which adds `audit_chain_events.actor_name`. Upgrade every server before recording with `by_actor`: 0.1.0 doesn't hash the name, so its verify reports such an event as altered. Run `audit:sink-setup` again to index `actor_name` in Elastic. CSV exports gain a last `actor_name` column.
+
+Named people as actors.
 
 - `by_actor(Actor::new("operator", "Sam"))`, with `.id(..)` where there is one, on `PendingEvent`, `ImportedEvent`, `Events` and `Export`, for people the application has no model of. Until now they could only be recorded as `system`.
 - `AuditEvent` has `actor_name`, in JSON Lines when there is one and in a new last CSV column. It's hashed only when present, so chains written by 0.1.0 verify unchanged.
-- **Upgrading:** run `laravel migrate`, for each organization's database too, which adds `audit_chain_events.actor_name`. Upgrade every server before recording with `by_actor`: 0.1.0 doesn't hash the name, so its verify reports such an event as altered. Run `audit:sink-setup` again to index `actor_name` in Elastic.
 
 ## 0.1.0
 
