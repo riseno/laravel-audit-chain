@@ -276,7 +276,7 @@ Triggers, on PostgreSQL, MySQL and SQLite: an UPDATE of a chained event is refus
 
 | Feature | Adds |
 | --- | --- |
-| `organization` | laravel-organization 0.5: a chain per organization, failing closed outside one, `Chain::platform()` on the central connection, `enable_row_level_security`, the purge of a shared database's chain on `OrganizationPurged` (recording `audit.chain_purged` in the application's chain), and `--organization` on the commands |
+| `organization` | laravel-organization 0.6: a chain per organization, failing closed outside one, `Chain::platform()` on the central connection, `enable_row_level_security`, the purge of a shared database's chain on `OrganizationPurged` (recording `audit.chain_purged` in the application's chain), and `--organization` on the commands |
 
 ## Testing the crate
 
