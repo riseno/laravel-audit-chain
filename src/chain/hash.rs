@@ -16,7 +16,7 @@ const SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// The event's hash, from its fields as they're stored.
 pub(crate) fn hash(event: &AuditEvent) -> laravel::Result<String> {
-    let document = json!({
+    let mut document = json!({
         "action": event.action,
         "actor_id": event.actor_id,
         "actor_type": event.actor_type,
@@ -31,6 +31,10 @@ pub(crate) fn hash(event: &AuditEvent) -> laravel::Result<String> {
         "subject_type": event.subject_type,
         "to_state": event.to_state,
     });
+    // Only when there is one, so an event without a name hashes as it did before names.
+    if let Some(name) = &event.actor_name {
+        document["actor_name"] = json!(name);
+    }
     let canonical =
         serde_json_canonicalizer::to_vec(&document).map_err(|error| Error::InvalidEvent {
             reason: format!("its fields aren't canonical JSON ({error})"),
@@ -100,6 +104,7 @@ mod tests {
             action: "request.approved".into(),
             actor_type: Some("user".into()),
             actor_id: Some("42".into()),
+            actor_name: None,
             subject_type: Some("request".into()),
             subject_id: Some("r-1".into()),
             from_state: Some("pending".into()),
@@ -170,13 +175,14 @@ mod tests {
     #[test]
     fn covers_every_field_but_the_hash() {
         let original = hash(&event()).unwrap();
-        let changes: [fn(&mut AuditEvent); 13] = [
+        let changes: [fn(&mut AuditEvent); 14] = [
             |e| e.id = Uuid::nil(),
             |e| e.organization_id = 0,
             |e| e.seq = Some(2),
             |e| e.action = "request.denied".into(),
             |e| e.actor_type = Some("member".into()),
             |e| e.actor_id = None,
+            |e| e.actor_name = Some("Dana".into()),
             |e| e.subject_type = None,
             |e| e.subject_id = Some("r-2".into()),
             |e| e.from_state = None,

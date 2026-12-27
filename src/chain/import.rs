@@ -10,7 +10,7 @@ use crate::chain::events::named;
 use crate::chain::hash::{hash, to_the_second};
 use crate::chain::record::{ATTEMPTS, Draft, append, insert, lock_head, move_head};
 use crate::models::event::EventRow;
-use crate::{AuditEvent, Chain, Error};
+use crate::{Actor, AuditEvent, Chain, Error};
 
 /// How many imported events a transaction of the backfill chains.
 const BATCH: u64 = 500;
@@ -66,15 +66,20 @@ impl ImportedEvent {
     /// Who did it: any model, as [`PendingEvent::by`](crate::PendingEvent::by).
     pub fn by<M: Model>(mut self, actor: &M) -> Self {
         let (kind, id) = named(actor);
-        self.draft.actor_type = Some(kind);
-        self.draft.actor_id = Some(id);
+        self.draft.set_actor(kind, Some(id), None);
         self
     }
 
     /// Who did it, when it's no model, as [`PendingEvent::by_system`](crate::PendingEvent::by_system).
     pub fn by_system(mut self, name: impl Into<String>) -> Self {
-        self.draft.actor_type = Some("system".to_owned());
-        self.draft.actor_id = Some(name.into());
+        self.draft
+            .set_actor("system".to_owned(), Some(name.into()), None);
+        self
+    }
+
+    /// Who did it, by type and name, as [`PendingEvent::by_actor`](crate::PendingEvent::by_actor).
+    pub fn by_actor(mut self, actor: Actor) -> Self {
+        self.draft.set_actor(actor.kind, actor.id, Some(actor.name));
         self
     }
 
@@ -126,6 +131,7 @@ impl ImportedEvent {
             action: draft.action,
             actor_type: draft.actor_type,
             actor_id: draft.actor_id,
+            actor_name: draft.actor_name,
             subject_type: draft.subject_type,
             subject_id: draft.subject_id,
             from_state: draft.from_state,

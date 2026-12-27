@@ -43,16 +43,21 @@ An event being recorded: await it to append it. Its setters take `self`.
 | --- | --- |
 | `.by(&model)` | The actor: the model's morph name and key |
 | `.by_system(name)` | The actor `system` and `name`, such as `scheduler` or `ops@cli` |
+| `.by_actor(actor)` | An [`Actor`](#actor) who is no model: type, name, and ID where there is one |
 | `.on(&model)` | The subject: the model's morph name and key |
 | `.subject(type, id)` | A subject that's no model, such as `("connector", "aws")` |
 | `.from(state)`, `.to(state)` | The subject's state before and after |
 | `.with(json)` | Details, any `serde_json::Value` |
 
-Awaited, it validates (`InvalidEvent`, whose `fix` says what to do about the rule broken: an action of 1 to 100 characters, types and states up to 100, IDs up to 255, no NUL, no integer in details past ±(2^53 − 1)), then in `transaction_with_attempts(5, ..)` locks the head, making a genesis head for a new chain, takes the next seq, hashes, inserts, moves the head and dispatches `AuditRecorded`. Inside the caller's transaction it's a savepoint, and commits or rolls back with it. A genesis head over chained events fails closed with `HeadMissing`.
+Awaited, it validates (`InvalidEvent`, whose `fix` says what to do about the rule broken: an action of 1 to 100 characters, types and states up to 100, IDs and names up to 255, no NUL, no integer in details past ±(2^53 − 1)), then in `transaction_with_attempts(5, ..)` locks the head, making a genesis head for a new chain, takes the next seq, hashes, inserts, moves the head and dispatches `AuditRecorded`. Inside the caller's transaction it's a savepoint, and commits or rolls back with it. A genesis head over chained events fails closed with `HeadMissing`.
+
+## `Actor`
+
+Someone the application has no model of. `Actor::new(actor_type, name)`, such as `Actor::new("operator", "Sam")`, then `.id(id)` where there is one (anything `ToString`). The last of `by`, `by_actor` and `by_system` wins. One with a model's morph name and key is the same actor to `actor_is` and `find_actor_in`.
 
 ## `AuditEvent`
 
-An event, `Serialize` and `Deserialize`, read-only. Fields: `id: Uuid`, `organization_id: i64`, `seq: Option<i64>` (`None` while imported and unchained), `action: String`, `actor_type`, `actor_id`, `subject_type`, `subject_id`, `from_state`, `to_state: Option<String>`, `details: Option<Value>`, `prev_hash`, `hash: Option<String>`, `created_at: Timestamp` (to the second). Its JSON is what's hashed, with `hash` too.
+An event, `Serialize` and `Deserialize`, read-only. Fields: `id: Uuid`, `organization_id: i64`, `seq: Option<i64>` (`None` while imported and unchained), `action: String`, `actor_type`, `actor_id`, `actor_name` (left out of the JSON when `None`), `subject_type`, `subject_id`, `from_state`, `to_state: Option<String>`, `details: Option<Value>`, `prev_hash`, `hash: Option<String>`, `created_at: Timestamp` (to the second). Its JSON is what's hashed, with `hash` too.
 
 | Method | Returns |
 | --- | --- |
@@ -70,6 +75,7 @@ A chain's chained events, from [`Chain::events`](#chain). Filters and order take
 | Method | Does |
 | --- | --- |
 | `.by(&model)`, `.by_system(name)` | Those that actor did |
+| `.by_actor(actor)` | Those the [`Actor`](#actor) did: by type and ID, or with no ID by type and name |
 | `.on(&model)`, `.subject(type, id)` | Those done to that subject |
 | `.action(action)` | Those of one action |
 | `.between(from, until)` | Those recorded from `from` to `until`, both included |
@@ -117,12 +123,12 @@ An export of a chain's chained events up to its head when it starts, in seq orde
 | `.between(from, until)` | The events recorded from `from` to `until`, both included, as `Events::between` |
 | `.between_days(first, last)` | The events of days `first` to `last` in UTC, as `Events::between_days` |
 | `.action(action)` | One action's events |
-| `.by(&model)`, `.by_system(name)` | Who exported it, the actor of its `audit.exported` record |
+| `.by(&model)`, `.by_actor(actor)`, `.by_system(name)` | Who exported it, the actor of its `audit.exported` record |
 | `.csv()`, `.json()` | CSV, the default, or JSON Lines |
 | `.store(path)` | [`PendingStore`](#pendingstore): the file on a disk |
 | `.download(name)` | `laravel::http::Download`, streamed as it's sent: the `audit.exported` record is made first. With row-level security on the package's tables, it's `DownloadUnderRowLevelSecurity` before anything is recorded or sent, as it's read after the handler returns |
 
-- **CSV:** a header row, `id, seq, created_at, action, actor_type, actor_id, subject_type, subject_id, from_state, to_state, details, prev_hash, hash`, details as JSON, RFC 4180 quoting, and a `'` before a cell that starts with `=`, `+`, `-`, `@`, a tab or a CR.
+- **CSV:** a header row, `id, seq, created_at, action, actor_type, actor_id, subject_type, subject_id, from_state, to_state, details, prev_hash, hash, actor_name`, details as JSON, RFC 4180 quoting, and a `'` before a cell that starts with `=`, `+`, `-`, `@`, a tab or a CR.
 - **JSON Lines:** an event a line, those keys and `organization_id`, as `AuditEvent` serializes: drop `hash`, canonicalize as RFC 8785, and the SHA-256 is the hash.
 - Each export records `audit.exported` in its chain with `{"from", "until", "action", "format", "rows"}`, before the file is written: an export whose record can't be made isn't written.
 
@@ -135,7 +141,7 @@ An export of a chain's chained events up to its head when it starts, in seq orde
 
 ## `ImportedEvent`
 
-An event of another log, for [`Chain::import`](#chain). `ImportedEvent::new(action)`, then the setters of [`PendingEvent`](#pendingevent) (`by`, `by_system`, `on`, `subject`, `from`, `to`, `with`), and:
+An event of another log, for [`Chain::import`](#chain). `ImportedEvent::new(action)`, then the setters of [`PendingEvent`](#pendingevent) (`by`, `by_actor`, `by_system`, `on`, `subject`, `from`, `to`, `with`), and:
 
 | Method | Sets |
 | --- | --- |
@@ -259,7 +265,7 @@ With the `organization` feature, the current chain outside an organization is la
 
 | Table | Rows |
 | --- | --- |
-| `audit_chain_events` | An event: `id` uuid, `organization_id` (default `0`), `seq` (null until chained), `import_order` (an imported row's place in the order imports gave it, for the backfill; null once chained), `action`, `actor_type`/`actor_id`, `subject_type`/`subject_id`, `from_state`/`to_state`, `details` json, `prev_hash`, `hash`, `created_at`. Unique `(organization_id, seq)`; indexes on `(organization_id, created_at)`, `(subject_type, subject_id)` and `(actor_type, actor_id)` |
+| `audit_chain_events` | An event: `id` uuid, `organization_id` (default `0`), `seq` (null until chained), `import_order` (an imported row's place in the order imports gave it, for the backfill; null once chained), `action`, `actor_type`/`actor_id`/`actor_name`, `subject_type`/`subject_id`, `from_state`/`to_state`, `details` json, `prev_hash`, `hash`, `created_at`. Unique `(organization_id, seq)`; indexes on `(organization_id, created_at)`, `(subject_type, subject_id)` and `(actor_type, actor_id)` |
 | `audit_chain_heads` | A chain's head: `organization_id` key, `seq`, `hash`, `last_event_id`, `updated_at` |
 | `audit_chain_cursors` | A sink's cursor for a chain: `sink`, `organization_id`, `seq`, `updated_at`. Unique `(sink, organization_id)` |
 | `audit_chain_purges` | A chain being purged, for the transaction that deletes it |

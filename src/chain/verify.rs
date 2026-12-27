@@ -335,6 +335,7 @@ mod tests {
                     action: "document.signed".into(),
                     actor_type: Some("user".into()),
                     actor_id: Some(seq.to_string()),
+                    actor_name: None,
                     subject_type: None,
                     subject_id: None,
                     from_state: None,

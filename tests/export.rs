@@ -10,7 +10,7 @@ use laravel::time::Timestamp;
 use laravel_audit_chain::prelude::*;
 use serde_json::{Value, json};
 
-const HEADER: &str = "id,seq,created_at,action,actor_type,actor_id,subject_type,subject_id,from_state,to_state,details,prev_hash,hash";
+const HEADER: &str = "id,seq,created_at,action,actor_type,actor_id,subject_type,subject_id,from_state,to_state,details,prev_hash,hash,actor_name";
 
 /// A cluster of one, its `local` disk faked.
 async fn exporting() -> (Cluster, FakeDisk) {
@@ -74,12 +74,12 @@ async fn stores_csv_with_a_header_and_cells_kept_from_formulas() {
         [
             HEADER.to_owned(),
             format!(
-                "{},1,{NOW},document.signed,system,'=cmd|' /C calc'!A0,document,\"a,b\",draft,\"signed \"\"final\"\"\",\"{{\"\"n\"\":-1}}\",{}",
+                "{},1,{NOW},document.signed,system,'=cmd|' /C calc'!A0,document,\"a,b\",draft,\"signed \"\"final\"\"\",\"{{\"\"n\"\":-1}}\",{},",
                 tricky.id,
                 hashes(tricky)
             ),
             format!(
-                "{},2,{NOW},document.filed,,,,,,,,{}",
+                "{},2,{NOW},document.filed,,,,,,,,{},",
                 plain.id,
                 hashes(plain)
             ),
@@ -126,8 +126,13 @@ async fn json_lines_recompute_to_the_stored_hashes() {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        // The CSV's columns and the chain, which the hash covers too...
-        let mut columns: Vec<&str> = HEADER.split(',').chain(["organization_id"]).collect();
+        // The CSV's columns and the chain, which the hash covers too, without the actor's name
+        // when there's none...
+        let mut columns: Vec<&str> = HEADER
+            .split(',')
+            .filter(|column| *column != "actor_name")
+            .chain(["organization_id"])
+            .collect();
         columns.sort_unstable();
         assert_eq!(keys, columns);
     }

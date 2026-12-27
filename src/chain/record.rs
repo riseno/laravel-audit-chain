@@ -8,11 +8,12 @@ use laravel::model::{Model, create, update};
 use laravel::str::Uuid;
 use serde_json::Value;
 
+use crate::chain::events::named;
 use crate::chain::hash::{GENESIS, has_nul, hash, to_the_second, unsafe_integer};
 use crate::events::AuditRecorded;
 use crate::models::event::EventRow;
 use crate::models::head::HeadRow;
-use crate::{AuditEvent, Chain, Error};
+use crate::{Actor, AuditEvent, Chain, Error};
 
 /// How many times an append is tried, should the database make it a deadlock's victim, as two
 /// first appends to a chain on MySQL can be.
@@ -47,6 +48,7 @@ pub(crate) struct Draft {
     pub(crate) action: String,
     pub(crate) actor_type: Option<String>,
     pub(crate) actor_id: Option<String>,
+    pub(crate) actor_name: Option<String>,
     pub(crate) subject_type: Option<String>,
     pub(crate) subject_id: Option<String>,
     pub(crate) from_state: Option<String>,
@@ -60,29 +62,38 @@ impl PendingEvent {
             chain,
             draft: Draft {
                 action,
-                actor_type: None,
-                actor_id: None,
-                subject_type: None,
-                subject_id: None,
-                from_state: None,
-                to_state: None,
-                details: None,
+                ..Draft::default()
             },
         }
     }
 
     /// Who did it: any model, kept as its morph name and its key as text.
     pub fn by<M: Model>(mut self, actor: &M) -> Self {
-        self.draft.actor_type = Some(M::META.morph.to_owned());
-        self.draft.actor_id = Some(M::META.key.get(actor).to_string());
+        let (kind, id) = named(actor);
+        self.draft.set_actor(kind, Some(id), None);
         self
     }
 
     /// Who did it, when it's no model: a process or a person outside the application, kept as
     /// the actor `system` and `name`, such as `scheduler` or `ops@cli`.
     pub fn by_system(mut self, name: impl Into<String>) -> Self {
-        self.draft.actor_type = Some("system".to_owned());
-        self.draft.actor_id = Some(name.into());
+        self.draft
+            .set_actor("system".to_owned(), Some(name.into()), None);
+        self
+    }
+
+    /// Who did it, when it's a person or another actor the application has no model of: their
+    /// type, such as `operator`, their name, and their ID where there is one. See [`Actor`].
+    ///
+    /// ```no_run
+    /// use laravel_audit_chain::{Actor, audit};
+    ///
+    /// # async fn example() -> laravel::Result<()> {
+    /// audit("request.approved").by_actor(Actor::new("operator", "Sam")).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn by_actor(mut self, actor: Actor) -> Self {
+        self.draft.set_actor(actor.kind, actor.id, Some(actor.name));
         self
     }
 
@@ -141,6 +152,13 @@ impl IntoFuture for PendingEvent {
 }
 
 impl Draft {
+    /// Sets the whole actor, so one named before leaves nothing behind.
+    pub(crate) fn set_actor(&mut self, kind: String, id: Option<String>, name: Option<String>) {
+        self.actor_type = Some(kind);
+        self.actor_id = id;
+        self.actor_name = name;
+    }
+
     pub(crate) fn validate(&self) -> laravel::Result<()> {
         let refuse = |reason: String, fix: String| Err(Error::InvalidEvent { reason, fix }.into());
         if self.action.is_empty() {
@@ -153,6 +171,7 @@ impl Draft {
             ("action", Some(&self.action), 100),
             ("actor type", self.actor_type.as_ref(), 100),
             ("actor ID", self.actor_id.as_ref(), 255),
+            ("actor name", self.actor_name.as_ref(), 255),
             ("subject type", self.subject_type.as_ref(), 100),
             ("subject ID", self.subject_id.as_ref(), 255),
             ("from state", self.from_state.as_ref(), 100),
@@ -204,6 +223,7 @@ pub(crate) async fn append(organization_id: i64, draft: &Draft) -> laravel::Resu
             action: draft.action.clone(),
             actor_type: draft.actor_type.clone(),
             actor_id: draft.actor_id.clone(),
+            actor_name: draft.actor_name.clone(),
             subject_type: draft.subject_type.clone(),
             subject_id: draft.subject_id.clone(),
             from_state: draft.from_state.clone(),
@@ -278,6 +298,7 @@ pub(crate) async fn insert(event: &AuditEvent, import_order: Option<i64>) -> lar
         action: event.action.clone(),
         actor_type: event.actor_type.clone(),
         actor_id: event.actor_id.clone(),
+        actor_name: event.actor_name.clone(),
         subject_type: event.subject_type.clone(),
         subject_id: event.subject_id.clone(),
         from_state: event.from_state.clone(),

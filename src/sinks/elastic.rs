@@ -434,6 +434,7 @@ impl Sink for ElasticSink {
                         "action": keyword,
                         "actor_type": keyword,
                         "actor_id": keyword,
+                        "actor_name": keyword,
                         "subject_type": keyword,
                         "subject_id": keyword,
                         "from_state": keyword,

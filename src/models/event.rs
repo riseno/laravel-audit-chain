@@ -19,10 +19,14 @@ pub struct AuditEvent {
     pub seq: Option<i64>,
     /// What was done, such as `request.approved`.
     pub action: String,
-    /// Who did it: a model's morph name, such as `user`, or `system`.
+    /// Who did it: a model's morph name, such as `user`, `system`, or a named actor's type.
     pub actor_type: Option<String>,
     /// The actor's key as text, or the system's name.
     pub actor_id: Option<String>,
+    /// The name of an actor recorded by [`by_actor`](crate::PendingEvent::by_actor). Left out of
+    /// the JSON when there's none, as it's left out of the hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
     /// What it was done to: a model's morph name, or a type the application names.
     pub subject_type: Option<String>,
     pub subject_id: Option<String>,
@@ -50,6 +54,7 @@ pub(crate) struct EventRow {
     pub action: String,
     pub actor_type: Option<String>,
     pub actor_id: Option<String>,
+    pub actor_name: Option<String>,
     pub subject_type: Option<String>,
     pub subject_id: Option<String>,
     pub from_state: Option<String>,
@@ -69,6 +74,7 @@ impl From<EventRow> for AuditEvent {
             action: row.action,
             actor_type: row.actor_type,
             actor_id: row.actor_id,
+            actor_name: row.actor_name,
             subject_type: row.subject_type,
             subject_id: row.subject_id,
             from_state: row.from_state,

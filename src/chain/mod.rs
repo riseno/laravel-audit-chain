@@ -1,3 +1,4 @@
+mod actor;
 mod anchor;
 mod events;
 mod export;
@@ -8,6 +9,7 @@ pub(crate) mod verify;
 
 use std::future::Future;
 
+pub use actor::Actor;
 pub use events::Events;
 pub use export::{Export, PendingStore};
 pub use import::ImportedEvent;

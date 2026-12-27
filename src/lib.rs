@@ -11,7 +11,7 @@ pub mod sinks;
 
 pub use async_trait::async_trait;
 pub use chain::{
-    Chain, Events, Export, ImportedEvent, PendingEvent, PendingStore, Problem, Verification,
+    Actor, Chain, Events, Export, ImportedEvent, PendingEvent, PendingStore, Problem, Verification,
 };
 pub use error::Error;
 #[cfg(feature = "organization")]
@@ -52,5 +52,5 @@ pub const TABLES: [&str; 4] = [
 
 /// What most code needs: `use laravel_audit_chain::prelude::*;`.
 pub mod prelude {
-    pub use crate::{AuditChainServiceProvider, AuditEvent, Chain, Error, audit};
+    pub use crate::{Actor, AuditChainServiceProvider, AuditEvent, Chain, Error, audit};
 }

@@ -10,7 +10,7 @@ use laravel::time::tz::TimeZone;
 use serde_json::Value;
 
 use crate::models::event::EventRow;
-use crate::{AuditEvent, Chain};
+use crate::{Actor, AuditEvent, Chain};
 
 impl Chain {
     /// The chain's events, oldest first, filtered and ordered as the [`Events`] it returns says.
@@ -54,7 +54,7 @@ impl Chain {
 #[must_use = "events are read when `get`, `first`, `find` or `paginate` is awaited"]
 pub struct Events {
     chain: Chain,
-    actor: Option<(String, String)>,
+    actor: Option<ActorFilter>,
     subject: Option<(String, String)>,
     action: Option<String>,
     between: Option<(Timestamp, Timestamp)>,
@@ -63,17 +63,37 @@ pub struct Events {
     limit: Option<u64>,
 }
 
+/// Which actor's events [`Events`] reads.
+#[derive(Clone, Debug)]
+enum ActorFilter {
+    /// By type and ID.
+    Id(String, String),
+    /// One with no ID, by type and name.
+    Name(String, String),
+}
+
 impl Events {
     /// Those `actor` did: any model.
     pub fn by<M: Model>(mut self, actor: &M) -> Self {
-        self.actor = Some(named(actor));
+        let (kind, id) = named(actor);
+        self.actor = Some(ActorFilter::Id(kind, id));
         self
     }
 
     /// Those the system `name` did, as recorded with
     /// [`by_system`](crate::PendingEvent::by_system).
     pub fn by_system(mut self, name: impl Into<String>) -> Self {
-        self.actor = Some(("system".to_owned(), name.into()));
+        self.actor = Some(ActorFilter::Id("system".to_owned(), name.into()));
+        self
+    }
+
+    /// Those `actor` did, as recorded with [`by_actor`](crate::PendingEvent::by_actor): by type
+    /// and ID, whatever the name was then, or for one with no ID, by type and name.
+    pub fn by_actor(mut self, actor: Actor) -> Self {
+        self.actor = Some(match actor.id {
+            Some(id) => ActorFilter::Id(actor.kind, id),
+            None => ActorFilter::Name(actor.kind, actor.name),
+        });
         self
     }
 
@@ -218,10 +238,18 @@ impl Events {
     fn query(&self, organization_id: i64) -> db::Builder<EventRow> {
         let mut query = EventRow::query()
             .filter(EventRow::organization_id.eq(organization_id) & EventRow::seq.is_not_null());
-        if let Some((kind, id)) = &self.actor {
-            query = query.filter(
-                EventRow::actor_type.eq(kind.as_str()) & EventRow::actor_id.eq(id.as_str()),
-            );
+        match &self.actor {
+            Some(ActorFilter::Id(kind, id)) => {
+                query = query.filter(
+                    EventRow::actor_type.eq(kind.as_str()) & EventRow::actor_id.eq(id.as_str()),
+                );
+            }
+            Some(ActorFilter::Name(kind, name)) => {
+                query = query
+                    .filter(EventRow::actor_type.eq(kind.as_str()) & EventRow::actor_id.is_null())
+                    .filter(EventRow::actor_name.eq(name.as_str()));
+            }
+            None => {}
         }
         if let Some((kind, id)) = &self.subject {
             query = query.filter(

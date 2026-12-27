@@ -16,13 +16,13 @@ use serde_json::json;
 use crate::chain::events::days;
 use crate::models::event::EventRow;
 use crate::models::head::HeadRow;
-use crate::{AuditEvent, Chain, Error, PendingEvent};
+use crate::{Actor, AuditEvent, Chain, Error, PendingEvent};
 
 /// How many events a batch of an export reads.
 const BATCH: u64 = 500;
 
 /// The CSV's columns. A file is one chain's, so `organization_id` isn't one of them.
-const COLUMNS: [&str; 13] = [
+const COLUMNS: [&str; 14] = [
     "id",
     "seq",
     "created_at",
@@ -36,6 +36,8 @@ const COLUMNS: [&str; 13] = [
     "details",
     "prev_hash",
     "hash",
+    // Added after the rest, so a column's place in an older export holds.
+    "actor_name",
 ];
 
 impl Chain {
@@ -69,9 +71,9 @@ impl Chain {
 /// them.
 ///
 /// CSV has a header row, `id, seq, created_at, action, actor_type, actor_id, subject_type,
-/// subject_id, from_state, to_state, details, prev_hash, hash`, and `details` as JSON. A cell that
-/// starts with `=`, `+`, `-`, `@`, a tab or a CR has a `'` before it, so a spreadsheet doesn't run
-/// it as a formula. CSV is for reading: it can't tell an empty text from none. JSON Lines have one
+/// subject_id, from_state, to_state, details, prev_hash, hash, actor_name`, and `details` as JSON.
+/// A cell that starts with `=`, `+`, `-`, `@`, a tab or a CR has a `'` before it, so a spreadsheet
+/// doesn't run it as a formula. CSV is for reading: it can't tell an empty text from none. JSON Lines have one
 /// event a line, with those keys and `organization_id`, every field as the hash has it, so each
 /// line checks offline: drop `hash`, canonicalize as RFC 8785, and hash with SHA-256.
 ///
@@ -124,6 +126,13 @@ impl Export {
     /// Who exported it, when it's no model, such as `ops@cli`.
     pub fn by_system(mut self, name: impl Into<String>) -> Self {
         self.record = self.record.by_system(name);
+        self
+    }
+
+    /// Who exported it, by type and name, as
+    /// [`PendingEvent::by_actor`](crate::PendingEvent::by_actor).
+    pub fn by_actor(mut self, actor: Actor) -> Self {
+        self.record = self.record.by_actor(actor);
         self
     }
 
@@ -280,6 +289,7 @@ impl Format {
                     .transpose()?,
                 event.prev_hash.clone(),
                 event.hash.clone(),
+                event.actor_name.clone(),
             ]),
         })
     }

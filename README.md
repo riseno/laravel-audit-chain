@@ -20,7 +20,7 @@ providers.add(
 
 // Record: in the current organization's chain, or the application's
 let event = audit("request.approved")
-    .by(&member)                                   // any model, or .by_system("scheduler")
+    .by(&member)                                   // any model, .by_actor(..) or .by_system(..)
     .on(&request)                                  // any model, or .subject("connector", "aws")
     .from("pending").to("approved")                // a state change, if it is one
     .with(json!({ "reason": "on call" }))          // any JSON
@@ -106,11 +106,31 @@ Chain::platform().record("plugin.published").by_system("ops@cli").await?;
 # Ok(()) }
 ```
 
-- **Who and what:** `by(&model)` and `on(&model)` take any model, kept as its morph name and its key as text, whatever the key's type; `by_system(name)` and `subject(type, id)` are for what isn't one. `from(..)` and `to(..)` name a state change, and `with(json)` any details.
+- **Who and what:** `by(&model)` and `on(&model)` take any model, kept as its morph name and its key as text, whatever the key's type; `by_actor(..)`, `by_system(name)` and `subject(type, id)` are for what isn't one. `from(..)` and `to(..)` name a state change, and `with(json)` any details.
 - **The chain:** `audit(..)` records in the current chain, the current organization's with the `organization` feature, where it fails with `NoCurrentOrganization` outside one, else the application's. `Chain::platform()` is the application's chain from anywhere.
 - **Refused before anything is written,** as `Error::InvalidEvent`: an action of 1 to 100 characters, types and states up to 100, IDs up to 255, no NUL anywhere, and no integer in details past ±(2^53 − 1), as the hash reads numbers as doubles: store bigger ones as strings. Its `reason` names the rule broken, and its hint what to do about it.
 - **The time** is the application clock's, `laravel::now()`, to the second, so it hashes the same whatever the database keeps. Order is by seq.
 - **The append locks the chain's head** for the rest of its transaction, takes the next seq, hashes, inserts and moves the head. Inside your transaction, it commits or rolls back with what you changed; otherwise it's a transaction of its own, retried 5 times if the database makes it a deadlock's victim. As appends to one chain take turns, an event recorded early in a long transaction holds the others back: record late, or keep transactions short.
+
+### A person who isn't a model
+
+When there's no model to pass, as with a member or an operator known by name, record an `Actor`: a type, a name, and their ID where there is one. Keep `by_system(name)` for processes.
+
+```rust,no_run
+# use laravel_audit_chain::prelude::*;
+# async fn example(member_id: u64) -> laravel::Result<()> {
+audit("request.approved")
+    .by_actor(Actor::new("user", "Dana").id(member_id))  // actor_type user, actor_id, actor_name
+    .await?;
+audit("request.denied")
+    .by_actor(Actor::new("operator", "Sam"))             // no ID: actor_type operator, actor_name
+    .await?;
+# Ok(()) }
+```
+
+- **In reads and exports** the type is `actor_type`, the ID `actor_id` and the name `actor_name`, the last column of a CSV. `events().by_actor(..)` finds them by type and ID, or by type and name for one with no ID.
+- **With a model's morph name as the type and its key as the ID,** `Actor::new("user", "Dana").id(dana.id)` is the same actor as `by(&dana)`, with the name kept as it was that day.
+- **The name is hashed** when there is one, so a changed name breaks the chain. It can't be changed or erased later, so record only what you may keep.
 
 ## Read the log
 
@@ -133,7 +153,7 @@ let head = chain.head().await?;                                          // its 
 # Ok(()) }
 ```
 
-- **Filters:** `by(&model)` or `by_system(name)`, `on(&model)` or `subject(type, id)`, `action(..)`, `between(from, until)` with both ends included, `between_days(first, last)` for whole days in UTC, as the application's clock is, and `after_seq(n)`. **Order:** `oldest()`, the default, or `latest()`, by seq. Then `get()` (with `limit(n)`), `first()`, `find(id)` or `paginate(per_page)`, which reads the request's `page`.
+- **Filters:** `by(&model)`, `by_actor(..)` or `by_system(name)`, `on(&model)` or `subject(type, id)`, `action(..)`, `between(from, until)` with both ends included, `between_days(first, last)` for whole days in UTC, as the application's clock is, and `after_seq(n)`. **Order:** `oldest()`, the default, or `latest()`, by seq. Then `get()` (with `limit(n)`), `first()`, `find(id)` or `paginate(per_page)`, which reads the request's `page`.
 - **The chained events:** an imported one shows once it's backfilled. The chain is the one `events()` was called on, so an organization reads its own.
 - **The models back:** `find_actor_in(query)` and `find_subject_in(query)` read them with the query you read that model with, `Member::scoped()` for a laravel-organization scoped model, which finds it in the current organization alone. `None` for the system, another kind of model, or one that's gone. With a database each, a central model such as `User` is read on the central connection, as laravel-organization reads it: `central(|| event.find_actor_in(User::query())).await?`.
 
@@ -249,7 +269,7 @@ let download = Chain::current().export().download("audit.csv").await?;
 
 An export has the chain's events up to its head when it starts, in seq order, read 500 at a time as the file is written. Each export is recorded in the chain it exported as `audit.exported`, with `from`, `until`, `action`, `format` and `rows` in its details, before the file is written, so there's no export without its record. Store exports on a private disk: they have every field, details included.
 
-- **CSV** has a header row: `id, seq, created_at, action, actor_type, actor_id, subject_type, subject_id, from_state, to_state, details, prev_hash, hash`, with `details` as JSON. A cell that starts with `=`, `+`, `-`, `@`, a tab or a CR gets a `'` before it, so a spreadsheet shows it rather than runs it. CSV is for reading: it can't tell an empty text from none.
+- **CSV** has a header row: `id, seq, created_at, action, actor_type, actor_id, subject_type, subject_id, from_state, to_state, details, prev_hash, hash, actor_name`, with `details` as JSON. A cell that starts with `=`, `+`, `-`, `@`, a tab or a CR gets a `'` before it, so a spreadsheet shows it rather than runs it. CSV is for reading: it can't tell an empty text from none.
 - **JSON Lines** have an event a line, with those keys and `organization_id`, exactly as the hash has them. Each line checks offline with any RFC 8785 library: drop `hash`, canonicalize, and compare the SHA-256.
 
 `laravel audit:export --from=2027-01-01 --to=2027-03-31 [--organization=acme|--platform] [--action=..] [--format=csv|json] [--disk=local] [--path=..]` exports one chain, from the first day to the last in UTC, as `between_days` reads them, to `exports/audit-{chain}-{from}-{to}.csv` (or `.jsonl`) on the disk. With the `organization` feature it needs `--organization` or `--platform`. Its record names the actor `{user}@cli`, as the operating system names the user.
@@ -411,7 +431,7 @@ What it doesn't do:
 
 ## How it's hashed
 
-Each event's `hash` is the SHA-256, as hex, of its other fields as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON: `action`, `actor_id`, `actor_type`, `created_at` (to the second, as `2027-01-04T09:00:00Z`), `details`, `from_state`, `id`, `organization_id`, `prev_hash`, `seq`, `subject_id`, `subject_type` and `to_state`. `prev_hash` is the hash of the event before it, 64 zeros for the first, so an exported line is checked with any JCS library: drop `hash`, canonicalize, hash. The details are hashed as they're stored, and integers in them past ±(2^53 − 1) are refused, as JCS reads numbers as doubles.
+Each event's `hash` is the SHA-256, as hex, of its other fields as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON: `action`, `actor_id`, `actor_type`, `created_at` (to the second, as `2027-01-04T09:00:00Z`), `details`, `from_state`, `id`, `organization_id`, `prev_hash`, `seq`, `subject_id`, `subject_type` and `to_state`, and `actor_name` for an event that has one, left out, not `null`, for one that hasn't. `prev_hash` is the hash of the event before it, 64 zeros for the first, so an exported line is checked with any JCS library: drop `hash`, canonicalize, hash. The details are hashed as they're stored, and integers in them past ±(2^53 − 1) are refused, as JCS reads numbers as doubles.
 
 ## Test your app
 
