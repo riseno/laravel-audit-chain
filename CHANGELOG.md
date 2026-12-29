@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+`Events::page(n)` picks the page `paginate` reads, for code that has the number itself, such as a server function. Without it, `paginate` reads the request's `page` as before. No migrations, and the hash is unchanged.
+
+### Upgrading
+
+Set `laravel-audit-chain = "0.4"`.
+
 ## 0.3.0
 
 Released on 2026-12-27, for `laravel-rust` 0.7.0 and laravel-organization 0.6.

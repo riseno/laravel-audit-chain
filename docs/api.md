@@ -86,7 +86,8 @@ A chain's chained events, from [`Chain::events`](#chain). Filters and order take
 | `.get()` | `Vec<AuditEvent>` |
 | `.first()` | `Option<AuditEvent>`: the first in the order |
 | `.find(id)` | `Option<AuditEvent>`, if it's one of them |
-| `.paginate(per_page)` | `laravel::pagination::Paginator<AuditEvent>`, from the request's `page` |
+| `.page(n)` | Which page `paginate` reads, from 1 (`0` is 1), in place of the request's `page` |
+| `.paginate(per_page)` | `laravel::pagination::Paginator<AuditEvent>`, page `.page(n)`, else the request's `page` |
 
 ## `Verification`
 

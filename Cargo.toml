@@ -1,6 +1,6 @@
 [package]
 name = "laravel-audit-chain"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 description = "A tamper-evident audit log for Laravel Rust: append-only events in one hash chain per organization and one for the application, hashed as RFC 8785 canonical JSON, with chain heads, verify, backfill, anchors on a disk, CSV and JSON exports, and sinks such as an Elastic data stream, reconciled."

@@ -62,11 +62,11 @@ Every type, method, event, error, table and command is in the [reference](docs/a
 
 ```toml
 [dependencies]
-laravel-audit-chain = "0.3"
-# laravel-audit-chain = { version = "0.3", features = ["organization"] }   # laravel-organization 0.6
+laravel-audit-chain = "0.4"
+# laravel-audit-chain = { version = "0.4", features = ["organization"] }   # laravel-organization 0.6
 ```
 
-laravel-audit-chain 0.3 is for laravel-rust 0.7.0 and, with the feature, laravel-organization 0.6, on SQLite, PostgreSQL or MySQL. For laravel-rust 0.5, use laravel-audit-chain 0.2.x. It needs Rust 1.99 or newer.
+laravel-audit-chain 0.4 is for laravel-rust 0.7.0 and, with the feature, laravel-organization 0.6, on SQLite, PostgreSQL or MySQL. For laravel-rust 0.5, use laravel-audit-chain 0.2.x. It needs Rust 1.99 or newer.
 
 ```rust,no_run
 # use laravel::Application;
@@ -153,7 +153,7 @@ let head = chain.head().await?;                                          // its 
 # Ok(()) }
 ```
 
-- **Filters:** `by(&model)`, `by_actor(..)` or `by_system(name)`, `on(&model)` or `subject(type, id)`, `action(..)`, `between(from, until)` with both ends included, `between_days(first, last)` for whole days in UTC, as the application's clock is, and `after_seq(n)`. **Order:** `oldest()`, the default, or `latest()`, by seq. Then `get()` (with `limit(n)`), `first()`, `find(id)` or `paginate(per_page)`, which reads the request's `page`.
+- **Filters:** `by(&model)`, `by_actor(..)` or `by_system(name)`, `on(&model)` or `subject(type, id)`, `action(..)`, `between(from, until)` with both ends included, `between_days(first, last)` for whole days in UTC, as the application's clock is, and `after_seq(n)`. **Order:** `oldest()`, the default, or `latest()`, by seq. Then `get()` (with `limit(n)`), `first()`, `find(id)` or `paginate(per_page)`, which reads the request's `page`, or the number `page(n)` gives it, for a server function or a job that has no `?page=`.
 - **The chained events:** an imported one shows once it's backfilled. The chain is the one `events()` was called on, so an organization reads its own.
 - **The models back:** `find_actor_in(query)` and `find_subject_in(query)` read them with the query you read that model with, `Member::scoped()` for a laravel-organization scoped model, which finds it in the current organization alone. `None` for the system, another kind of model, or one that's gone. With a database each, a central model such as `User` is read on the central connection, as laravel-organization reads it: `central(|| event.find_actor_in(User::query())).await?`.
 

@@ -32,6 +32,7 @@ impl Chain {
             after_seq: None,
             latest: false,
             limit: None,
+            page: None,
         }
     }
 }
@@ -61,6 +62,7 @@ pub struct Events {
     after_seq: Option<i64>,
     latest: bool,
     limit: Option<u64>,
+    page: Option<u64>,
 }
 
 /// Which actor's events [`Events`] reads.
@@ -168,6 +170,19 @@ impl Events {
         self
     }
 
+    /// Which page [`paginate`](Self::paginate) reads, from 1, in place of the request's `page`:
+    /// for code that has the number itself, such as a server function or a job.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// let third = laravel_audit_chain::Chain::current().events().latest().page(3).paginate(20).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn page(mut self, page: u64) -> Self {
+        self.page = Some(page);
+        self
+    }
+
     /// The events.
     ///
     /// # Errors
@@ -221,7 +236,8 @@ impl Events {
             .await
     }
 
-    /// A page of `per_page` of them, from the request's `page` parameter.
+    /// A page of `per_page` of them: the one [`page`](Self::page) names, else the request's `page`
+    /// parameter's.
     ///
     /// # Errors
     ///
@@ -229,7 +245,11 @@ impl Events {
     pub async fn paginate(self, per_page: u64) -> laravel::Result<Paginator<AuditEvent>> {
         self.chain
             .run(async |organization_id| {
-                let page = self.query(organization_id).paginate(per_page).await?;
+                let mut page = self.query(organization_id).paginate(per_page);
+                if let Some(number) = self.page {
+                    page = page.page(number);
+                }
+                let page = page.await?;
                 Ok(page.map(AuditEvent::from))
             })
             .await

@@ -257,3 +257,39 @@ async fn a_name_the_model_doesnt_have_finds_none() {
         .await
         .unwrap();
 }
+
+/// `page` picks the page where there's no request's `page` to read, such as in a server function.
+#[tokio::test]
+async fn a_page_is_picked_by_number() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let events = record(5).await?;
+            let chain = Chain::current();
+            let latest = || chain.events().latest();
+
+            let first = latest().page(1).paginate(2).await?;
+            assert_eq!(first.items(), [events[4].clone(), events[3].clone()]);
+            assert_eq!((first.current_page(), first.total()), (1, 5));
+
+            // The last page holds what's left..
+            let last = latest().page(3).paginate(2).await?;
+            assert_eq!(last.items(), [events[0].clone()]);
+            assert_eq!((last.current_page(), last.last_page()), (3, 3));
+            assert!(!last.has_more_pages());
+
+            // ..past it there's nothing, and page 0 is the first.
+            let past = latest().page(4).paginate(2).await?;
+            assert!(past.items().is_empty());
+            assert_eq!((past.current_page(), past.total()), (4, 5));
+            assert_eq!(latest().page(0).paginate(2).await?.current_page(), 1);
+
+            // Filters hold on every page.
+            let filtered = chain.events().after_seq(3).page(2).paginate(1).await?;
+            assert_eq!(filtered.items(), [events[4].clone()]);
+            assert_eq!(filtered.total(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
